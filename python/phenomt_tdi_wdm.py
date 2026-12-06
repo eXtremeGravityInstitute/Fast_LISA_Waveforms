@@ -451,6 +451,9 @@ class IntrinsicGrid:
     model_time: np.ndarray | None = None
     response_switch_detector_time: float | None = None
     exact_response_samples: int = 0
+    model_amplitude: np.ndarray | None = None
+    model_phase: np.ndarray | None = None
+    model_frequency: np.ndarray | None = None
 
 
 @dataclass
@@ -1200,6 +1203,7 @@ def transform_plan(
     shape: WDMShape,
     *,
     center_source_time: np.ndarray | None = None,
+    endpoint_dt_override: float | None = None,
 ) -> np.ndarray:
     """Plan the endpoint FFT on the SSB output-time coordinate.
 
@@ -1220,10 +1224,18 @@ def transform_plan(
         t22_output = float(np.interp(t22, center_source_time, response_time))
 
     setup = np.zeros(7, dtype=np.float64)
-    dte = 1.0 / (6.0 * fring)
-    if dte < shape.dt:
-        dte = shape.dt
-    dte = shape.dt * math.floor(dte / shape.dt)
+    if endpoint_dt_override is None:
+        dte = 1.0 / (6.0 * fring)
+        if dte < shape.dt:
+            dte = shape.dt
+        # Packet FFT lengths must be powers of two on the WDM time lattice.
+        # A stride such as 3*dt makes every endpoint packet ineligible.
+        stride = min(shape.nf, max(1, math.floor(dte / shape.dt)))
+        dte = shape.dt * (1 << (stride.bit_length() - 1))
+    else:
+        dte = float(endpoint_dt_override)
+        if not (math.isfinite(dte) and 0.0 < dte <= shape.dt):
+            raise ValueError("endpoint_dt_override must be in (0, shape.dt]")
     setup[0] = dte
 
     rise = 1000.0 * chirp_mass
@@ -1560,17 +1572,9 @@ def build_intrinsic_grid(
     """Build the current production sparse-intrinsic/hybrid-response AP grid."""
 
     m1, m2, chi1, chi2 = source.masses_seconds()
-    if intrinsic_backend == "local":
-        model = IMRPhenomT22.from_masses(m1, m2, chi1, chi2, coefficient_backend=coefficient_backend)
-    elif intrinsic_backend == "phentax":
-        # Import lazily so the normal NumPy/Numba path has no JAX dependency
-        # or startup cost. Phentax22Adapter presents the same arbitrary-time
-        # 2,2 amplitude/frequency/phase interface used by this planner.
-        from phentax22_adapter import Phentax22Adapter
-
-        model = Phentax22Adapter.from_masses(m1, m2, chi1, chi2)
-    else:
-        raise ValueError("intrinsic_backend must be 'local' or 'phentax'")
+    if intrinsic_backend != "local":
+        raise ValueError("this source release supports intrinsic_backend='local' only")
+    model = IMRPhenomT22.from_masses(m1, m2, chi1, chi2, coefficient_backend=coefficient_backend)
     planning_model = getattr(model, "planning_model", model)
     total_mass = m1 + m2
     eta = m1 * m2 / (total_mass * total_mass)
@@ -1618,7 +1622,7 @@ def build_intrinsic_grid(
     tau_model = (model_time - tc) / total_mass
     evaluated = model.evaluate_tau(tau_model)
     omega_model = np.asarray(evaluated["omega22"], dtype=np.float64) / total_mass
-    amp_scale = math.sqrt(2.0) * eta * total_mass / (source.distance_gpc * GPSEC)
+    amp_scale = total_mass / (source.distance_gpc * GPSEC)
     amplitude_model = amp_scale * np.asarray(evaluated["amp_abs"], dtype=np.float64)
     frequency_model = omega_model / (2.0 * PI)
 
@@ -1658,6 +1662,9 @@ def build_intrinsic_grid(
         setup,
         model,
         model_time=model_time,
+        model_amplitude=amplitude_model,
+        model_phase=phase_model,
+        model_frequency=frequency_model,
         response_switch_detector_time=switch_detector,
         exact_response_samples=int(np.count_nonzero(exact)),
     )
@@ -2340,8 +2347,12 @@ def build_direct_endpoint_waveforms(
     start = float(setup[2])
     rise = float(setup[3])
     endpoint_time = start + dte * np.arange(nend, dtype=np.float64)
-    amp_spline = make_ap_spline(intrinsic.bary_time, intrinsic.amplitude)
-    phase_spline = make_ap_spline(intrinsic.bary_time, intrinsic.phase)
+    if intrinsic.model_amplitude is None:  # Source arrays supplied directly.
+        knots, amplitude, phase = intrinsic.bary_time, intrinsic.amplitude, intrinsic.phase
+    else:
+        knots, amplitude, phase = intrinsic.model_time, intrinsic.model_amplitude, intrinsic.model_phase
+    amp_spline = make_ap_spline(knots, amplitude)
+    phase_spline = make_ap_spline(knots, phase)
 
     swsh22norm = math.sqrt(5.0 / (64.0 * PI))
     cosi = source.cos_inclination
@@ -2909,6 +2920,31 @@ def tukey_inplace(data: np.ndarray, alpha: float) -> None:
         data[imax + 1 :] *= 0.5 * (1.0 + np.cos(PI * ((i - float(imax)) / float(nwin))))
 
 
+def coarsen_partition_sampling(
+    samples_per_column: int,
+    fmin: float,
+    fmax: float,
+    heterodyne_layer: int,
+    taper_bandwidth: float,
+    shape: WDMShape,
+) -> int:
+    """Allow one dyadic cadence reduction if the tapered baseband fits."""
+
+    candidate = samples_per_column // 2
+    if candidate < 2 or candidate & (candidate - 1) or 2 * candidate != samples_per_column:
+        return samples_per_column
+    if not (math.isfinite(fmin) and math.isfinite(fmax) and math.isfinite(taper_bandwidth)):
+        return samples_per_column
+    shift = heterodyne_layer * shape.DF
+    extent = max(abs(fmin - shift), abs(fmax - shift))
+    # The Meyer width selects packets, not the bandwidth of the FFT input.
+    # Retain headroom for both track error and the actual time taper.
+    required = max(1.05 * extent, extent + taper_bandwidth)
+    if candidate * shape.DF > required:
+        return candidate
+    return samples_per_column
+
+
 def wdm_band_for_frequency_range(fstart: float, fend: float, shape: WDMShape) -> tuple[int, int]:
     """Choose the heterodyne layer and local bandwidth for a finite band."""
 
@@ -2976,11 +3012,8 @@ def wdmtran_heterodyne_frequency(kx: int, kw: int, data: np.ndarray, shape: WDMS
     tukey_inplace(work, 8.0 / float(shape.nt))
     hfft = np.fft.rfft(work)
     phihf = phihetf_ucb(nfx, shape)
-    # ``wdmtranF`` starts from the one-sided FFT of a real heterodyned
-    # signal.  The historical UCB implementation omitted the conversion to
-    # the frequency-domain Meyer normalization now used by wd_viafreq and the
-    # PhenomT/FEW sparse paths.  The missing amplitude factor is sqrt(8/15).
-    fac = math.sqrt(8.0 / 15.0) / math.sqrt(float(nx) / 2.0)
+    # Physical Parseval normalization of the heterodyned Meyer packets.
+    fac = 1.0 / math.sqrt(float(nx) / 2.0)
 
     half_nt = shape.nt // 2
     j = np.arange(-half_nt, half_nt, dtype=np.int64)
@@ -3351,7 +3384,7 @@ def wdm_track(freq: np.ndarray, phase: np.ndarray, amp: np.ndarray, nmid: np.nda
             phihf = phitilde(np.arange(0, half + 1, dtype=np.float64) * dom, shape)
             window = phihf[np.abs(base_n - half)]
             window[0] = 0.0
-            scale = math.sqrt(8.0 * PI / 15.0) / (float(ntx) * shape.DT)
+            scale = math.sqrt(PI) / (float(ntx) * shape.DT)
             cache[ntx] = (base_n, j, jf, window, dfx, scale)
         base_n, j, jf, window, dfx, scale = cache[ntx]
         half = ntx // 2
@@ -3515,6 +3548,7 @@ def apply_short_fft_threshold(
     shape: WDMShape,
     *,
     blend_half_width: float = 0.0,
+    dense_time_origin: int = 0,
 ) -> tuple[int, int]:
     """Replace or blend endpoint WDM layers with native short-FFT bins.
 
@@ -3522,6 +3556,9 @@ def apply_short_fft_threshold(
     blend used by the Fisher-tested C path.  No endpoint ``A(f),phi(f)`` spline
     bridge is constructed: native short-FFT bins go directly through the local
     Meyer packet transform.
+
+    A compact output buffer can begin at WDM time column ``dense_time_origin``.
+    Packet centers and Fourier phases always use the full observation grid.
     """
 
     dte = float(setup[0])
@@ -3570,6 +3607,8 @@ def apply_short_fft_threshold(
     # Keep the batched complex work arrays modest even if a future plan puts
     # many long packets in one size class.
     maximum_batch_elements = 1 << 20
+    output_start = max(0, dense_time_origin)
+    output_stop = min(shape.nt, dense_time_origin + dense.shape[0])
 
     for (ntx, nblock), group in groups.items():
 
@@ -3590,7 +3629,7 @@ def apply_short_fft_threshold(
             phihf = phitilde(np.arange(0, half + 1, dtype=np.float64) * dom, shape)
             window = phihf[np.abs(base_n - half)]
             window[0] = 0.0
-            scale = math.sqrt(8.0 * PI / 15.0) / (float(ntx) * shape.DT)
+            scale = math.sqrt(PI) / (float(ntx) * shape.DT)
             packet_cache[ntx] = (base_n, j, jf, window, dfx, scale)
         base_n, _j, jf, window, dfx, scale = packet_cache[ntx]
         half = ntx // 2
@@ -3644,9 +3683,9 @@ def apply_short_fft_threshold(
             output_time = (
                 base_n[np.newaxis, :] + centers[:, np.newaxis] - half
             )
-            keep = (output_time >= 0) & (output_time < shape.nt)
+            keep = (output_time >= output_start) & (output_time < output_stop)
             packet_index, local_index = np.nonzero(keep)
-            rows = output_time[packet_index, local_index]
+            rows = output_time[packet_index, local_index] - dense_time_origin
             columns = modes[packet_index]
             values = wdmout[packet_index, local_index]
             if use_blend:
@@ -4176,7 +4215,7 @@ def main() -> None:
     parser.add_argument("--ecc-nmax", type=int, default=ECCENTRIC_DEFAULT_NMAX, help="Highest eccentric harmonic to include, 1 through 4.")
     parser.add_argument(
         "--intrinsic-backend",
-        choices=("local", "phentax"),
+        choices=("local",),
         default="local",
         help="Intrinsic 2,2 implementation for --source-model phenomt. Defaults to the local NumPy/Numba port.",
     )
@@ -4184,7 +4223,7 @@ def main() -> None:
         "--coefficient-backend",
         choices=("auto", "reference", "native", "python"),
         default="auto",
-        help="Coefficient source for --intrinsic-backend local; ignored by Phentax.",
+        help="Coefficient source for the local intrinsic waveform.",
     )
     parser.add_argument(
         "--wdm-blend-endpoint",
@@ -4318,7 +4357,7 @@ def main() -> None:
         print("intrinsic_backend local-THM modes 22pair wdm_method partitioned-fft")
     elif args.source_model == "phenomt" and result.intrinsic.model_time is not None:
         model_backend = getattr(result.intrinsic.model, "backend_name", "local")
-        coefficient_source = getattr(result.intrinsic.model, "coefficient_backend", "jax")
+        coefficient_source = result.intrinsic.model.coefficient_backend
         print(f"intrinsic_backend {model_backend} coefficient_backend {coefficient_source}")
         print(
             f"intrinsic_samples {result.intrinsic.model_time.size} "

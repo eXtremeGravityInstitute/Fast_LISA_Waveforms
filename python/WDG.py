@@ -1,9 +1,11 @@
 # Copyright (C) Neil Cornish and Noah Pearson.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Experimental modified gaussian "WDG" transform"""
+"""Meyer/WDM and modified Gaussian/Wilson transforms and their inverses."""
 
 import argparse
 import math
+import operator
+from functools import lru_cache
 import numpy as np
 import sys
 
@@ -112,41 +114,7 @@ def fw_freq(dataf, NF, NT, fs, q=8, window_choice="meyer"):
     dt = 1/fs
     Tobs = N*dt
 
-    # wavelet pixels
-    DF = 1/(2*dt*NF)
-
-    # angular frequency spacing
-    domega = 2*np.pi/Tobs
-
-    # get window
-    if window_choice == 'meyer':
-        max_l = NT//2
-        # frequencies to evaluate
-        fn = np.arange(max_l+1)/Tobs
-        phif = np.zeros(NT//2+1)
-        for i in range(NT//2+1):
-            w = i*domega
-            phif[i] = meyer_fd(w, DF)
-    elif window_choice == 'wilson':
-        if q < 1:
-            raise ValueError("q must be at least 1 for the Wilson window")
-
-        # The Wilson/modified Gaussian profile has exponential frequency tails.
-        # Keeping only the principal half-band is not enough: the missing tails
-        # produce percent-level Parseval errors. Increasing q rapidly suppresses
-        # the truncation error; for the bundled test data q=2 gives ~5e-4,
-        # q=4 gives ~1e-5, and q=8 gives ~1e-8.
-        max_l = q*NT//2
-        fn = np.arange(max_l+1)/Tobs
-        nu = 0.5
-        phif = wilson_fd(fn,DF,nu)
-
-        # wilson_fd() constructs a dimensionless profile. Match the physical
-        # normalization used by the Meyer window, Phi ~ 1/sqrt(DeltaOmega), so
-        # Parseval is measured in the same units as the C transforms.
-        phif = np.real_if_close(phif, tol=1000).astype(float)/np.sqrt(2*np.pi*DF)
-    else:
-        raise Exception('not a valid window choice')
+    max_l, phif = _frequency_window(NF, NT, fs, q, window_choice)
 
     # object to store wavelet coefficients
     wave = np.zeros((NT, NF+1))
@@ -191,6 +159,233 @@ def fw_freq(dataf, NF, NT, fs, q=8, window_choice="meyer"):
                     wave[n,m] = -scale*np.imag(data[n])
 
     return wave
+
+
+def _positive_integer(value, name):
+    """Require integer grid sizes, not bools or silently truncated floats."""
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"{name} must be a positive integer")
+    try:
+        result = operator.index(value)
+    except TypeError as exc:
+        raise ValueError(f"{name} must be a positive integer") from exc
+    if result < 1:
+        raise ValueError(f"{name} must be a positive integer")
+    return result
+
+
+@lru_cache(maxsize=8)
+def _frequency_window(NF, NT, fs, q, window_choice):
+    """Share the unchanged forward window with synthesis and refinement."""
+    Tobs = NF*NT/fs
+    DF = fs/(2*NF)
+    if window_choice == "meyer":
+        max_l = NT//2
+        phif = np.array([meyer_fd(i*(2*np.pi/Tobs), DF)
+                        for i in range(max_l+1)])
+    elif window_choice == "wilson":
+        q = _positive_integer(q, "q")
+        max_l = q*NT//2
+        phif = wilson_fd(np.arange(max_l+1)/Tobs, DF, 0.5)
+        phif = np.real_if_close(phif, tol=1000).astype(float)/np.sqrt(2*np.pi*DF)
+    else:
+        raise ValueError("window_choice must be 'meyer' or 'wilson'")
+    phif.setflags(write=False)
+    return max_l, phif
+
+
+class _InversePlan:
+    """Matrix-free analysis/physical adjoint with the original parity rules."""
+
+    def __init__(self, NF, NT, fs, q, window_choice):
+        self.nf, self.nt, self.fs = NF, NT, fs
+        self.n = NF*NT
+        self.duration = self.n/fs
+        self.scale = 2*np.sqrt(np.pi)/self.duration
+        self.wilson = window_choice == "wilson"
+        max_l, phif = _frequency_window(NF, NT, fs, q, window_choice)
+        # Keep the forward transform's half-open, possibly multiply wrapped
+        # tail interval exactly. Symmetrizing it would change the transform.
+        self.offsets = np.arange(-max_l, max_l, dtype=np.int64)
+        self.weights = phif[np.abs(self.offsets)]
+        self.packet_bins = (self.offsets % NT if self.wilson
+                            else self.offsets+NT//2)
+        layers = np.arange(NF+1)
+        self.even = (layers[:, None]+np.arange(NT)) % 2 == 0
+        self.sign = np.where(layers % 2 == 0, 1., -1.)[:, None]
+        self.ends = (layers == 0) | (layers == NF)
+        self.negative_bins = (-np.arange(self.n)) % self.n
+
+    def _bins_and_weights(self, layer):
+        bins = layer*(self.nt//2)+self.offsets
+        weights = self.weights
+        if not self.wilson and layer not in (0, self.nf):
+            weights = weights*((bins > 0) & (bins < self.n//2))
+        return bins % self.n, weights
+
+    def analysis(self, spectrum):
+        """Same map as fw_freq, vectorized for repeated residual checks."""
+        packets = np.zeros((self.nf+1, self.nt), dtype=complex)
+        for layer in range(self.nf+1):
+            bins, weights = self._bins_and_weights(layer)
+            if self.wilson:
+                np.add.at(packets[layer], self.packet_bins, spectrum[bins]*weights)
+            else:
+                packets[layer] = spectrum[bins]*weights
+        data = np.fft.ifft(packets, axis=-1)*self.nt
+        wave = self.scale*np.where(self.even, data.real, self.sign*data.imag)
+        wave[self.ends] = np.where(self.even[self.ends],
+                                  self.scale*data.real[self.ends]/np.sqrt(2.), 0.)
+        return np.ascontiguousarray(wave.T)
+
+    def adjoint(self, wave):
+        """Adjoint for sum(w*v) versus sum(X*conj(Y))/duration."""
+        dual = self.scale*wave.T*np.where(self.even, 1., 1j*self.sign)
+        dual[self.ends] = self.scale*wave.T[self.ends]/np.sqrt(2.)
+        packets = np.fft.fft(dual, axis=-1)
+        result = np.zeros(self.n, dtype=complex)
+        for layer in range(self.nf+1):
+            bins, weights = self._bins_and_weights(layer)
+            # Both packet tails and full-FFT bins can wrap more than once.
+            np.add.at(result, bins, packets[layer, self.packet_bins]*weights)
+        return .5*self.duration*(result+np.conj(result[self.negative_bins]))
+
+
+@lru_cache(maxsize=4)
+def _inverse_plan(NF, NT, fs, q, window_choice):
+    return _InversePlan(NF, NT, fs, q, window_choice)
+
+
+def _inverse_inputs(wave, NF, NT, fs, q, window_choice):
+    NF = _positive_integer(NF, "NF")
+    NT = _positive_integer(NT, "NT")
+    if NT % 2:
+        raise ValueError("NT must be even")
+    try:
+        fs = float(fs)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("fs must be finite and positive") from exc
+    if not np.isfinite(fs) or fs <= 0:
+        raise ValueError("fs must be finite and positive")
+    if window_choice not in ("meyer", "wilson"):
+        raise ValueError("window_choice must be 'meyer' or 'wilson'")
+    q = _positive_integer(q, "q") if window_choice == "wilson" else 1
+    wave = np.asarray(wave)
+    if wave.shape != (NT, NF+1) or np.iscomplexobj(wave):
+        raise ValueError(f"real coefficients with shape {(NT, NF+1)} required")
+    wave = np.asarray(wave, dtype=float)
+    if not np.all(np.isfinite(wave)):
+        raise ValueError("coefficients must be finite")
+    # These are not basis coefficients. Silently dropping them would make
+    # the promise of coefficient-space round trips misleading.
+    for layer in (0, NF):
+        if np.any(wave[(np.arange(NT)+layer) % 2 != 0, layer] != 0):
+            raise ValueError("nonzero invalid endpoint-parity coefficients")
+    return wave, _inverse_plan(NF, NT, fs, q, window_choice)
+
+
+def adjoint_freq(wave, NF, NT, fs, q=8, window_choice="meyer"):
+    """Sum the original basis atoms; return full physical FFT, fft(x)/fs.
+
+    For Meyer this is also the inverse. For finite-tail Gaussian/Wilson
+    coefficients it is only approximately the inverse: use wf_freq for
+    residual-corrected inversion. All omitted pixels must be explicitly
+    zero-filled in the complete real (NT, NF+1) array. Invalid endpoint
+    parity pixels must be zero. The input is never modified.
+    """
+    wave, plan = _inverse_inputs(wave, NF, NT, fs, q, window_choice)
+    return plan.adjoint(wave)
+
+
+def adjoint_time(wave, NF, NT, fs, q=8, window_choice="meyer"):
+    """Sum the original real basis atoms in time, with physical normalization."""
+    spectrum = adjoint_freq(wave, NF, NT, fs, q=q, window_choice=window_choice)
+    return np.fft.ifft(spectrum).real*float(fs)
+
+
+def wf_freq(wave, NF, NT, fs, q=8, window_choice="meyer", *,
+            rtol=1.e-12, maxiter=100):
+    """Inverse wavelet -> full Hermitian physical FFT, matching fw_freq input.
+
+    The output has NF*NT bins and normalization fft(x)/fs, including DC
+    and Nyquist. Use exactly the same grid, sample rate, window and Wilson
+    tail cutoff q as in the forward transform.
+
+    Meyer uses its orthonormal adjoint directly. Gaussian/Wilson uses the
+    adjoint plus matrix-free conjugate-gradient refinement because the
+    finite-tail window is not exactly orthogonal. The stopping criterion
+    is ||fw_freq(result)-wave||_2 <= rtol*||wave||_2. Failure to meet it
+    raises RuntimeError; maxiter counts correction steps, not samples.
+    No dense transform matrix is formed.
+
+    Coefficients must be a finite real array of shape (NT, NF+1), with
+    zero invalid endpoint-parity pixels. Masking other pixels to zero is
+    supported. For Wilson, this reconstructs with the dual basis; use
+    adjoint_freq instead to sum the original truncated basis atoms.
+    """
+    wave, plan = _inverse_inputs(wave, NF, NT, fs, q, window_choice)
+    try:
+        rtol = float(rtol)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("rtol must be finite and between zero and one") from exc
+    if not np.isfinite(rtol) or not 0 < rtol < 1:
+        raise ValueError("rtol must be finite and between zero and one")
+    maxiter = _positive_integer(maxiter, "maxiter")
+    amplitude = float(np.max(np.abs(wave)))
+    if amplitude == 0:
+        return np.zeros(plan.n, dtype=complex)
+    # Normalize once to protect the iterative dot products for physical
+    # strain (~1e-21), and for unusually large or small test inputs.
+    target = wave/amplitude
+    result = plan.adjoint(target)
+    if not plan.wilson:
+        return result*amplitude
+    tolerance = rtol*np.linalg.norm(target)
+    residual = target-plan.analysis(result)
+    if np.linalg.norm(residual) <= tolerance:
+        return result*amplitude
+    direction = residual.copy()
+    rr = float(np.sum(residual*residual))
+    # Solve W W* y = wave, accumulating x = W* y in Fourier space.
+    # W* is the physical adjoint, so W W* is symmetric positive definite
+    # on the valid coefficient layout, without Fourier endpoint weights
+    # having to enter this coefficient-space CG inner product.
+    for _ in range(maxiter):
+        step = plan.adjoint(direction)
+        mapped = plan.analysis(step)
+        curvature = float(np.sum(direction*mapped))
+        if not np.isfinite(curvature) or curvature <= 0:
+            raise RuntimeError("Wilson inverse lost positive curvature")
+        alpha = rr/curvature
+        result += alpha*step
+        residual -= alpha*mapped
+        new_rr = float(np.sum(residual*residual))
+        if np.sqrt(new_rr) <= tolerance:
+            # Check the true forward residual, not just CG's recurrence.
+            residual = target-plan.analysis(result)
+            new_rr = float(np.sum(residual*residual))
+            if np.sqrt(new_rr) <= tolerance:
+                return result*amplitude
+            direction = residual.copy()
+        else:
+            direction = residual+(new_rr/rr)*direction
+        rr = new_rr
+    relative_error = np.linalg.norm(target-plan.analysis(result))/np.linalg.norm(target)
+    raise RuntimeError(f"Wilson inverse did not converge after {maxiter} corrections "
+                       f"(relative coefficient residual {relative_error:.3g})")
+
+
+def wt_freq(wave, NF, NT, fs, q=8, window_choice="meyer", *,
+            rtol=1.e-12, maxiter=100):
+    """Inverse wavelet -> real time series; inverse of tw_freq.
+
+    See wf_freq for Wilson residual correction and the distinction from
+    adjoint_time. The result is fs*ifft(wf_freq(...)).real, with NF*NT
+    samples and no additional user normalization needed.
+    """
+    spectrum = wf_freq(wave, NF, NT, fs, q=q, window_choice=window_choice,
+                       rtol=rtol, maxiter=maxiter)
+    return np.fft.ifft(spectrum).real*float(fs)
 
 def write_gnuplot_data(path, wave, NF, NT, fs):
     dt = 1/fs

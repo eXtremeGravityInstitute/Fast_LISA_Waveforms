@@ -255,7 +255,7 @@ def write_run(run: GalacticBinaryRun, output: Path | str, diagnostics: bool) -> 
     waveform = run.waveform
     rows: list[tuple[str, str]] = [
         ("source_model", "circular_galactic_binary"),
-        ("wdm_normalization", "wd_viafreq_sqrt_8_over_15"),
+        ("wdm_normalization", "physical_parseval"),
         ("nf", str(waveform.shape.nf)),
         ("nt", str(waveform.shape.nt)),
         ("dt_seconds", f"{waveform.shape.dt:.15e}"),
@@ -412,7 +412,7 @@ def main() -> None:
             else "signed_fdot_chirplet_lookup"
         )
     )
-    print("wdm_normalization wd_viafreq_sqrt_8_over_15")
+    print("wdm_normalization physical_parseval")
     print(
         f"wdm_grid nt {shape.nt} nf {shape.nf} dt {shape.dt:.15e} "
         f"Tobs {shape.Tobs:.15e}"

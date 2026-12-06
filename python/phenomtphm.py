@@ -33,6 +33,7 @@ from phenomtphm_precession import (
 from phenomtphm_rotation import (
     build_projection,
     project_folded_pair,
+    project_folded_pair_cartesian,
     reference_adjoint_rotation,
     rotate_multipole_series,
 )
@@ -275,6 +276,7 @@ class IMRPhenomTPHM:
         observer_phi: float,
         polarization: float,
         return_modes: bool = False,
+        rotation_basis: str = "euler",
     ) -> TPHMWaveform:
         tau_array = np.ascontiguousarray(np.asarray(tau, dtype=np.float64))
         if tau_array.ndim != 1 or tau_array.size == 0:
@@ -282,7 +284,12 @@ class IMRPhenomTPHM:
         if np.any(np.diff(tau_array) <= 0.0):
             raise ValueError("tau must be strictly increasing")
 
-        trajectory = self.euler_angles(tau_array)
+        if rotation_basis == "euler":
+            trajectory = self.euler_angles(tau_array)
+        elif rotation_basis == "cartesian":
+            trajectory = self._precession_evolution.evaluate(tau_array, include_rotation=True)
+        else:
+            raise ValueError(f"unknown TPHM rotation basis: {rotation_basis!r}")
         coprecessing = self.carrier.evaluate_tau(
             tau_array,
             phi22=phi22,
@@ -306,15 +313,15 @@ class IMRPhenomTPHM:
         for ell, abs_m in self.carrier_modes:
             series = coprecessing[(ell, abs_m)]
             positive_mode = np.ascontiguousarray(series.hlm)
-            strain, quadrature = project_folded_pair(
-                ell,
-                abs_m,
-                trajectory.alpha,
-                trajectory.beta,
-                trajectory.gamma,
-                projections[ell],
-                positive_mode,
-            )
+            if trajectory.rotation is None:
+                strain, quadrature = project_folded_pair(
+                    ell, abs_m, trajectory.alpha, trajectory.beta, trajectory.gamma,
+                    projections[ell], positive_mode,
+                )
+            else:
+                strain, quadrature = project_folded_pair_cartesian(
+                    ell, abs_m, trajectory.rotation, projections[ell], positive_mode,
+                )
             key = (ell, abs_m)
             carriers[key] = TPHMCarrierSeries(
                 ell=ell,
@@ -385,6 +392,7 @@ class IMRPhenomTPHM:
         distance_gpc: float | None = None,
         return_modes: bool = False,
         phase_quadrature_order: int | None = None,
+        rotation_basis: str = "euler",
     ) -> TPHMWaveform:
         """Evaluate source times, optionally integrating frequency by quadrature.
 
@@ -411,14 +419,12 @@ class IMRPhenomTPHM:
             observer_phi=observer_phi,
             polarization=polarization,
             return_modes=return_modes,
+            rotation_basis=rotation_basis,
         )
         scale = (
             1.0
             if distance_gpc is None
-            else math.sqrt(2.0)
-            * self.carrier.eta
-            * self.total_mass
-            / (distance_gpc * GPSEC)
+            else self.total_mass / (distance_gpc * GPSEC)
         )
         if scale == 1.0:
             return result

@@ -268,7 +268,7 @@ def build_wdm_chirplet_lookup(
     ) * shape.dt
     insert = (transform_size - filter_samples) // 2
     padded = np.zeros(transform_size, dtype=np.complex128)
-    normalization = math.sqrt(8.0 / 15.0)
+    normalization = 1.0
     for rate_index, rate in enumerate(chirp_rates):
         fdot = rate * shape.DF / shape.Tfilt
         chirp = np.exp(1j * PI * fdot * tau * tau)

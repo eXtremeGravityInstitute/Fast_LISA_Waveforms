@@ -22,6 +22,21 @@ The algorithms and conventions are described in
 This is research software and a beta release, not a calibrated LISA analysis
 pipeline.
 
+## Changes in this beta
+
+- THM and TPHM default to pre-planned source and response grids, with
+  targeted refinement at TDI nulls and an additional spin-orbit spacing
+  limit for TPHM. The adaptive grids remain available for comparison.
+- Early FFTs use a cadence selected per block. The combined endpoint path
+  reduces repeated waveform and packet work and retains the intrinsic
+  resolution through low-mass mergers. FEW's default multimode block FFT
+  interpolates Cartesian TDI envelopes rather than unwrapping their phase.
+- Physical waveform amplitudes use `M/D_L` without an extra
+  `sqrt(2)*eta` multiplier. The real Meyer WDM normalization satisfies
+  Parseval: the complete transform has `sum(w**2) = dt * sum(h**2)`.
+  **Regenerate templates and derived products from the earlier beta.**
+  Do not mix the two amplitude or WDM conventions in one analysis.
+
 ## Requirements
 
 - C99 compiler and GNU Scientific Library (GSL), including `gsl-config`, for
@@ -30,7 +45,9 @@ pipeline.
   recommended for repeated fast calls. The Python ports do not require
   LALSuite, PyCBC, JAX, or Phentax.
 - [FastEMRIWaveforms (FEW)](https://github.com/BlackHolePerturbationToolkit/FastEMRIWaveforms)
-  in the Python environment for `few_tdi_wdm.py` only. FEW is not bundled.
+  in the Python environment for the EMRI drivers. FEW is not bundled.
+  Equatorial Kerr runs with QNM ringdown also require `qnm`; optional
+  FEW Tapestry plotting requires Matplotlib.
 
 Run the commands below from the repository root. The Python modules are in
 `python/`; C sources and their Makefiles are in `c/thm/` and
@@ -93,9 +110,9 @@ time-pixel spacing is `DT = nf * dt`, the frequency-layer spacing is
 `DF = 1 / (2 * nf * dt)` Hz, and `Tobs = nt * DT`. An interior pixel `(n,m)`
 is centered at approximately `t = n * DT` seconds and `f = m * DF` Hz;
 the DC (`m=0`) and Nyquist (`m=nf`) layers have special edge conventions.
-The time coordinate is the SSB output/data timestamp. A field named
-`detector_time` in some Python response grids is instead a retarded
-guiding-center **source argument**, not another output timestamp.
+The time coordinate is the SSB output/data timestamp. In the THM/TPHM
+response grid, the compatibility field `detector_time` is the retarded
+**source-time argument at the reference spacecraft**, not an output timestamp.
 
 | Driver | Main files or in-memory result |
 | --- | --- |
