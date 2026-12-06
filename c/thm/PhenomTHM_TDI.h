@@ -249,8 +249,9 @@ void thm_set_merger_grid_cap(double max_step_seconds,
  * Select the no-SPA, multi-region WDM engine for in-memory waveform calls.
  * Each folded carrier is split into bandwidth-limited, even-DF heterodyned
  * early blocks; all carriers share one full-rate endpoint FFT.  This is the
- * production default.  Pass zero to select the faster, less accurate
- * leading-SPA plus endpoint-FFT engine.  The default bandwidth is 0.016 Hz
+ * production default.  Pass zero only for diagnostics: the faster leading-SPA
+ * plus endpoint-FFT engine is not accurate enough for high-SNR likelihood or
+ * Fisher analyses.  The default bandwidth is 0.016 Hz
  * and the default endpoint taper margin is 3 cycles.
  */
 void thm_set_wdm_split_early_fft(int enabled, double bandwidth_hz,
@@ -332,6 +333,12 @@ THMWorkerWorkspace *thm_worker_workspace_create(
 void thm_worker_workspace_destroy(THMWorkerWorkspace *workspace);
 int thm_observation_wdm_grid_info(const THMObservationContext *context,
                                   THMWDMGridInfo *info);
+
+/* u_ref(t) = t - k.r_0(t), with position in light-seconds. Arrays may alias. */
+int thm_reference_spacecraft_times_context(
+    const THMObservationContext *context, THMWorkerWorkspace *workspace,
+    int n, const double *output_time, double ecliptic_latitude,
+    double ecliptic_longitude, double *reference_time);
 
 /*
  * Apply the selected X/Y/Z Michelson generation to a complex analytic source
@@ -551,14 +558,13 @@ int PhenomTHM_AP_IntrinsicAdaptive(double *params,
                                    double observation_tmin,
                                    double observation_tmax);
 
-/*
- * Production AP sampler for the current THM TDI+WDM path.  The expensive THM
- * modes are evaluated on an intrinsic source-time grid.  The response grid uses
- * the 10 ks TDI/orbit cadence while the intrinsic grid is smooth, then switches
- * to the full detector-aware planner near transfer-crossing/merger structure.
- * Sparse intervals are interpolated to the response grid; dense tail response
- * samples are inserted into the model grid and copied through exactly.
- */
+/* Shared pre-planners for THM and the aligned carriers of TPHM. */
+int thm_append_preplanned_intrinsic_grid(const IMRPhenomTHM *model, double tc,
+    double lo, double hi, double *time, int *n, int capacity);
+int thm_refine_preplanned_response_nulls(const IMRPhenomTHM *model, double tc,
+    double early_stop_u, int generation, double **time, int *length, int capacity);
+/* Explicit adaptive AP sampler: a 10 ks orbit cadence with detector-aware
+ * refinement near transfer crossings and merger. */
 int PhenomTHM_AP_IntrinsicTDIAdaptive(double *params,
                                       IMRPhenomTHM *model,
                                       IMRPhenomTHMMode *modes,

@@ -62,6 +62,7 @@ typedef struct
     double envelope_cache_seconds;
     double response_seconds;
     double early_blocks_seconds;
+    double early_fft_seconds;
     double early_source_seconds;
     double early_phase_anchor_seconds;
     double early_carrier_seconds;
@@ -72,6 +73,7 @@ typedef struct
     int post_tdi_envelope_samples;
     int used_post_tdi_envelope_groups;
     double endpoint_seconds;
+    int used_cached_endpoint;
     int wdm_active_layers;
     int wdm_pixels_per_channel;
     double endpoint_frequency_start;
@@ -174,6 +176,12 @@ void phenom_tphm_default_endpoint_window_context(
  * Times are detector/WDM times.  endpoint_start is the beginning of the
  * complementary early/late taper and endpoint_rise is its duration.
  */
+/* TPHM_FIXED_GRIDS=1 selects the experimental fixed intrinsic and
+ * reference-spacecraft response grids for the consistent post-TDI path.
+ * TPHM_FIXED_NULL_REFINEMENT=0 keeps the raw response seed without
+ * the local transfer-null refinements.
+ * The common endpoint then reuses the source-envelope cache by default;
+ * TPHM_CACHED_ENDPOINT=0 retains its independent source reconstruction. */
 int phenom_tphm_build_narrow_partition_context(
     const THMObservationContext *context,
     THMWorkerWorkspace *workspace,

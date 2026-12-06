@@ -771,6 +771,83 @@ cleanup:
     return status;
 }
 
+static int test_thm_merger_grid(int reference_only)
+{
+    const double params[11] = {2.0e5*TSUN, 1.0e5*TSUN, 0.42, 0.85, 0.0,
+                               3.0e7, 0.0, 2.31, 0.57, 0.4, 0.3};
+    const char *path = "thm_full_cadence_figure1.bin";
+    const char *prefix = getenv("THM_TEST_MERGER_GRID_DIAGNOSTIC");
+    THMObservationContext *context = thm_observation_context_create(0.0);
+    THMWorkerWorkspace *workspace = thm_worker_workspace_create(context);
+    THMSparseWDMTriplet candidate, reference;
+    int ch, status = 1;
+
+    thm_sparse_wdm_triplet_init(&candidate);
+    thm_sparse_wdm_triplet_init(&reference);
+    if(context == NULL || workspace == NULL) goto cleanup;
+    thm_set_wdm_split_early_fft(1, 0.016, 3.0);
+    if(!read_thm_full_cadence_cache(path, params, &reference))
+    {
+        clock_t start;
+        if(!reference_only)
+        {
+            fprintf(stderr, "Missing Figure 1 cache; run with THM_TEST_MERGER_GRID=reference first.\n");
+            goto cleanup;
+        }
+        start = clock();
+        thm_set_wdm_full_fft_reference(1);
+        status = generate_thm_tdi_wdm_context(context, workspace, params,
+                                              "default", &reference);
+        thm_set_wdm_full_fft_reference(0);
+        if(status != 0) goto cleanup;
+        if(!write_thm_full_cadence_cache(path, params, &reference))
+        {
+            status = 1;
+            goto cleanup;
+        }
+        printf("Figure 1 full-cadence reference written: %s, %.6f CPU s\n",
+               path, (double)(clock()-start)/CLOCKS_PER_SEC);
+    }
+    if(reference_only)
+    {
+        status = 0;
+        goto cleanup;
+    }
+    {
+        clock_t start = clock();
+        thm_set_fourier_ap_grid_diagnostic(prefix);
+        status = generate_thm_tdi_wdm_context(context, workspace, params,
+                                              "default", &candidate);
+        printf("Figure 1 fast waveform: status %d, %.6f CPU s\n",
+               status, (double)(clock()-start)/CLOCKS_PER_SEC);
+        if(status != 0) goto cleanup;
+    }
+    for(ch=0; ch<3; ch++)
+    {
+        const THMSparseWDMChannel *a = &candidate.channel[ch];
+        const THMSparseWDMChannel *b = &reference.channel[ch];
+        double mismatch = sparse_wdm_union_mismatch(a, b);
+        printf("figure1_channel %c match %.15f mismatch %.9e power_ratio %.9e fast_pixels %d reference_pixels %d\n",
+               "XYZ"[ch], 1.0-mismatch, mismatch,
+               sparse_wdm_power(a)/sparse_wdm_power(b), a->npixels, b->npixels);
+    }
+    if(prefix != NULL && prefix[0] != '\0')
+    {
+        char output[1024];
+        int length = snprintf(output, sizeof(output), "%s_fast.bin", prefix);
+        if(length < 0 || (size_t)length >= sizeof(output) ||
+           !write_thm_full_cadence_cache(output, params, &candidate))
+            status = 1;
+    }
+
+cleanup:
+    thm_sparse_wdm_triplet_free(&reference);
+    thm_sparse_wdm_triplet_free(&candidate);
+    thm_worker_workspace_destroy(workspace);
+    thm_observation_context_destroy(context);
+    return status;
+}
+
 int main(void)
 {
     const int test_tdi2 = getenv("TPHM_TEST_TDI2") != NULL;
@@ -808,6 +885,10 @@ int main(void)
     clock_t start, stop, setup_start;
     int i;
     int status = 0;
+    const char *merger_grid = getenv("THM_TEST_MERGER_GRID");
+
+    if(merger_grid != NULL)
+        return test_thm_merger_grid(strcmp(merger_grid, "reference") == 0);
 
     thm_complex_tdi_fft_block_init(&full_block);
     thm_complex_tdi_fft_block_init(&partition[0]);
@@ -1057,13 +1138,20 @@ int main(void)
                efficient_plan.envelope_cache_samples,
                efficient_plan.used_post_tdi_envelope_groups,
                efficient_plan.post_tdi_envelope_samples);
-        status = thm_build_complex_tdi_fft_block_interpolated_context(
-            context, workspace, phenom_tphm_complex_polarizations, &source,
-            2.31, 0.57, reference_nfft, efficient_start, 1.875,
-            0.9375, 0.0,
-            efficient_start, efficient_start+pixel_dt,
-            efficient_stop-pixel_dt, efficient_stop,
-            &efficient_reference);
+        printf("tphm_narrow_block_detail_seconds early_fft %.6f cached_endpoint %d\n",
+               efficient_plan.early_fft_seconds, efficient_plan.used_cached_endpoint);
+        if(getenv("TPHM_DIRECT_NARROW_REFERENCE") != NULL)
+            status = thm_build_complex_tdi_fft_block_context(
+                context, workspace, phenom_tphm_complex_polarizations, &source,
+                2.31, 0.57, reference_nfft, efficient_start, 1.875, 0.0,
+                efficient_start, efficient_start+pixel_dt,
+                efficient_stop-pixel_dt, efficient_stop, &efficient_reference);
+        else
+            status = thm_build_complex_tdi_fft_block_interpolated_context(
+                context, workspace, phenom_tphm_complex_polarizations, &source,
+                2.31, 0.57, reference_nfft, efficient_start, 1.875, 0.9375, 0.0,
+                efficient_start, efficient_start+pixel_dt,
+                efficient_stop-pixel_dt, efficient_stop, &efficient_reference);
         if(status != 0) goto cleanup;
         efficient_reference.frequency_start = 0.0;
         efficient_reference.frequency_stop = 4095.0/(2.0*4096.0*1.875);
@@ -1153,6 +1241,8 @@ int main(void)
                year_plan.envelope_cache_samples,
                year_plan.used_post_tdi_envelope_groups,
                year_plan.post_tdi_envelope_samples);
+        printf("tphm_year_block_detail_seconds early_fft %.6f cached_endpoint %d\n",
+               year_plan.early_fft_seconds, year_plan.used_cached_endpoint);
         if(status == 0 && year_plan.nblocks > 0)
         {
             const THMComplexTDIFFTBlock *endpoint =

@@ -1877,7 +1877,7 @@ class IMRPhenomT22:
         values["omega22_s"] = values["omega22"] / mass_seconds
         values["freq22_hz"] = values["omega22_s"] / (2.0 * math.pi)
         if distance_gpc is not None:
-            prefactor = math.sqrt(2.0) * self.eta * mass_seconds / (distance_gpc * GPSEC)
+            prefactor = mass_seconds / (distance_gpc * GPSEC)
             values["amp_physical"] = prefactor * values["amp_abs"]
         return values
 
@@ -1894,13 +1894,8 @@ class IMRPhenomT22:
         mass_seconds = self.total_mass if total_mass_seconds is None else total_mass_seconds
         times_arr = np.asarray(times, dtype=np.float64)
         omega_s = self.evaluate_times(times_arr, tc=tc, total_mass_seconds=mass_seconds)["omega22_s"]
-        spline = CubicSpline(times_arr, omega_s, bc_type="natural")
-        phase = np.empty_like(times_arr)
-        phase[0] = 0.0
-        for i in range(1, len(times_arr)):
-            phase[i] = phase[i - 1] + spline.integrate(times_arr[i - 1], times_arr[i])
-        phase_at_tc = spline.integrate(times_arr[0], tc)
-        return phase + (phi_c - phase_at_tc)
+        primitive = CubicSpline(times_arr, omega_s, bc_type="natural").antiderivative()
+        return (primitive(times_arr) - primitive(tc)) + phi_c
 
 
 __all__ = [

@@ -687,12 +687,9 @@ class IMRPhenomTHM:
         if tau.size < 2 or np.any(np.diff(tau) <= 0.0):
             raise ValueError("automatic 2,2 phase integration requires a strictly increasing grid")
         omega = self.mode22.evaluate_tau(tau)["omega22"]
-        spline = CubicSpline(tau, omega, bc_type="natural")
-        phase = np.empty_like(tau)
-        phase[0] = phi0
-        for i in range(1, tau.size):
-            phase[i] = phase[i - 1] + spline.integrate(tau[i - 1], tau[i])
-        return phase
+        primitive = CubicSpline(tau, omega, bc_type="natural").antiderivative()
+        integrated = primitive(tau)
+        return integrated + (phi0 - integrated[0])
 
     def evaluate_tau(
         self,
@@ -776,7 +773,7 @@ class IMRPhenomTHM:
         phi_start = self.mode22.phase22(float(tau[0])) + phic - self.mode22.phase22(0.0)
         phi = self._phase22_grid(tau, phi_start)
         dimensionless = self.evaluate_tau(tau, phi22=phi)
-        scale = 1.0 if distance_gpc is None else math.sqrt(2.0) * self.eta * self.total_mass / (distance_gpc * GPSEC)
+        scale = 1.0 if distance_gpc is None else self.total_mass / (distance_gpc * GPSEC)
         return {
             mode: ModeSeries(
                 series.ell,

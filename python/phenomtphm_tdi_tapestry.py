@@ -21,6 +21,7 @@ from phenomthm_tdi_wdm import (
     CHANNELS,
     TRIPLES,
     _partition_blocks_to_wdm,
+    _model_phase_splines,
     _response_geometry,
     _tdi_delays_and_coefficients,
 )
@@ -36,11 +37,8 @@ from phenomtphm_tdi_wdm import (
 def _polarization_envelope_splines(intrinsic: TPHMIntrinsicGrid):
     real_splines = []
     imag_splines = []
-    phase_splines = []
+    phase_splines = _model_phase_splines(intrinsic)
     for carrier in range(len(intrinsic.modes)):
-        phase_splines.append(
-            make_ap_spline(intrinsic.waveform_time, intrinsic.model_phase[carrier])
-        )
         for envelope in (intrinsic.plus_envelope[carrier], intrinsic.cross_envelope[carrier]):
             real_splines.append(make_ap_spline(intrinsic.waveform_time, envelope.real))
             imag_splines.append(make_ap_spline(intrinsic.waveform_time, envelope.imag))

@@ -9,6 +9,7 @@
 #include "PhenomTPHM_TDI.h"
 
 #include <float.h>
+#include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -122,7 +123,8 @@ int phenom_tphm_tdi_source_initialize(
     source->observer_theta = observer_theta;
     source->observer_phi = observer_phi;
     source->polarization = polarization;
-    source->strain_scale = sqrt(2.0)*source->eta*total_mass/
+    /* Twisted-up intrinsic modes already contain their eta dependence. */
+    source->strain_scale = total_mass/
                            (distance_gpc*TPHM_GPC_SECONDS);
 
     /* Anchor the higher-mode merger phases once.  Subsequent partitioned
@@ -949,6 +951,78 @@ static double tphm_smooth_step(double t, double t1, double t2)
 
 typedef struct
 {
+    double fade_start, source_stop, output_stop;
+    THMComplexPolarizationEvaluator evaluate;
+    void *userdata;
+} TPHMRingdownCutoff;
+
+static void tphm_ringdown_cutoff(
+    const THMObservationContext *context, THMWorkerWorkspace *workspace,
+    const PhenomTPHMTDISource *source, double latitude, double longitude,
+    double output_stop, double sample_dt, TPHMRingdownCutoff *cutoff)
+{
+    const IMRPhenomTHM *model = &source->waveform.carrier;
+    const double mass = source->total_mass;
+    const double path = thm_observation_tdi_generation(context) == 2 ? 10.0 : 6.0;
+    double peak = 0.0, slowest = 0.0, end, mapped;
+    int i;
+    const char *enabled = getenv("TPHM_TRUNCATE_RINGDOWN");
+    cutoff->source_stop = cutoff->output_stop = INFINITY;
+    if(enabled != NULL && atoi(enabled) == 0) return;
+    for(i=0; i<model->nmodes; i++)
+    {
+        const IMRPhenomTHMModeState *mode = &model->modes[i];
+        const int is22 = mode->ell == 2 && mode->abs_emm == 2;
+        const double alpha = is22 ? model->mode22.alpha1RD : mode->amp.alpha1RD;
+        if(mode->is_zero_by_symmetry) continue;
+        if(!isfinite(alpha) || !(alpha > 0.0)) return;
+        slowest = fmax(slowest, mass/alpha);
+        if(!is22) peak = fmax(peak, mass*mode->amp.tshift);
+    }
+    if(!(slowest > 0.0)) return;
+    peak += source->coalescence_time;
+    end = peak + 20.0*slowest;
+    if(end >= output_stop+500.0) return;
+    mapped = end;
+    for(i=0; i<2; i++)
+    {
+        double u;
+        if(thm_reference_spacecraft_times_context(context, workspace, 1, &mapped,
+             latitude, longitude, &u) != 0) return;
+        mapped += end-u;
+    }
+    mapped += path*THM_TDI_LARM_NOMINAL_SECONDS;
+    if(mapped+sample_dt < output_stop)
+    {
+        cutoff->fade_start = peak+16.0*slowest;
+        cutoff->source_stop = end;
+        cutoff->output_stop = mapped;
+    }
+}
+
+static int tphm_tapered_polarizations(void *userdata, int n, const double *time,
+    double complex *plus, double complex *cross)
+{
+    TPHMRingdownCutoff *cutoff = userdata;
+    int i, live = n;
+    while(live > 0 && time[live-1] >= cutoff->source_stop) live--;
+    if(live > 0)
+    {
+        const int status = cutoff->evaluate(cutoff->userdata, live, time, plus, cross);
+        if(status != 0) return status;
+        for(i=live-1; i>=0 && time[i]>cutoff->fade_start; i--)
+        {
+            double weight = 1.0-tphm_smooth_step(time[i], cutoff->fade_start, cutoff->source_stop);
+            plus[i] *= weight;
+            cross[i] *= weight;
+        }
+    }
+    for(i=live; i<n; i++) plus[i] = cross[i] = 0.0;
+    return 0;
+}
+
+typedef struct
+{
     int n;
     int ncarriers;
     double *time;
@@ -999,6 +1073,8 @@ typedef struct
     int n;
     int ncarriers;
     double *time;
+    gsl_spline **phase_spline;
+    gsl_interp_accel **phase_acc;
     gsl_spline **plus_real_spline;
     gsl_spline **plus_imag_spline;
     gsl_spline **cross_real_spline;
@@ -1057,6 +1133,10 @@ static void tphm_complex_envelope_cache_free(
     if(cache == NULL) return;
     for(k=0; k<cache->ncarriers; k++)
     {
+        if(cache->phase_spline != NULL && cache->phase_spline[k] != NULL)
+            gsl_spline_free(cache->phase_spline[k]);
+        if(cache->phase_acc != NULL && cache->phase_acc[k] != NULL)
+            gsl_interp_accel_free(cache->phase_acc[k]);
         if(cache->plus_real_spline != NULL &&
            cache->plus_real_spline[k] != NULL)
             gsl_spline_free(cache->plus_real_spline[k]);
@@ -1088,6 +1168,8 @@ static void tphm_complex_envelope_cache_free(
     free(cache->cross_real_spline);
     free(cache->plus_imag_spline);
     free(cache->plus_real_spline);
+    free(cache->phase_acc);
+    free(cache->phase_spline);
     free(cache->time);
     memset(cache, 0, sizeof(*cache));
 }
@@ -1098,6 +1180,151 @@ static int tphm_double_compare(const void *left, const void *right)
     const double b = *(const double *)right;
     return a < b ? -1 : a > b ? 1 : 0;
 }
+
+enum { TPHM_FIXED_KNOT_CAPACITY = 131072 };
+
+typedef struct
+{
+    int n;
+    double *output_time;
+    double *reference_time;
+} TPHMFixedResponseGrid;
+
+static int tphm_append_knot(double *time, int *n, double t)
+{
+    if(*n >= TPHM_FIXED_KNOT_CAPACITY) return 1;
+    time[(*n)++] = t;
+    return 0;
+}
+
+
+static int tphm_has_in_plane_spin(const PhenomTPHMTDISource *source)
+{
+    const IMRPhenomTPHMPrecessionConfig *p = &source->waveform.precession;
+    return p->chi1[0] != 0.0 || p->chi1[1] != 0.0 || p->chi2[0] != 0.0 || p->chi2[1] != 0.0;
+}
+
+static double tphm_spin_orbit_step_scale(double mass, double eta, double angle)
+{
+    const double frac = 2.0*eta/(1.0+sqrt(fmax(0.0, 1.0-4.0*eta)));
+    const double k_so = 1.5-frac-0.5*frac*frac;
+    return angle*mass/(k_so*pow(5.0*mass/(256.0*eta), 5.0/8.0));
+}
+
+/* Same merger-relative seed as _fixed_tphm_response_grid in Python.
+ * Place knots in spacecraft source time u, then invert u(t) for TDI. */
+static int tphm_build_fixed_response_grid(
+    const THMObservationContext *context, THMWorkerWorkspace *workspace,
+    const PhenomTPHMTDISource *source, double latitude, double longitude,
+    double start, double stop, double waveform_stop, TPHMFixedResponseGrid *fixed)
+{
+    const IMRPhenomTHM *model = &source->waveform.carrier;
+    const double mass = source->total_mass, tc = source->coalescence_time;
+    const int generation = thm_observation_tdi_generation(context);
+    const char *null_option = getenv("TPHM_FIXED_NULL_REFINEMENT");
+    const char *spin_option = getenv("TPHM_SPIN_ORBIT_RESPONSE");
+    const double spin_power_step = tphm_has_in_plane_spin(source) &&
+        (spin_option == NULL || atoi(spin_option) != 0) ?
+        (3.0/8.0)*tphm_spin_orbit_step_scale(mass, source->eta, 0.5) : 0.0;
+    const double stencil = (generation == 2 ? 8.0 : 4.0) *
+                           THM_TDI_LARM_NOMINAL_SECONDS;
+    const double floor_step = 1.0, early_cap = 4.0e4, tail_cap = 2.0e4;
+    const double dense_before = ceil(stencil);
+    const double break_time = fmax(dense_before + floor_step, 1.3e4 * mass);
+    const double break_step = fmax(floor_step, 1.8e3 * mass);
+    double output_bounds[3] = {start, stop, waveform_stop};
+    double bounds[3], damping_time = 0.0, omega_max = 0.0;
+    double anchor, t, step;
+    int i, pass;
+
+    if(thm_reference_spacecraft_times_context(context, workspace, 3,
+           output_bounds, latitude, longitude, bounds) != 0)
+        return 1;
+    for(i=0; i<model->nmodes; i++)
+    {
+        const IMRPhenomTHMModeState *mode = &model->modes[i];
+        const int is22 = mode->ell == 2 && mode->abs_emm == 2;
+        const double alpha = is22 ? model->mode22.alpha1RD : mode->phase.alpha1RD;
+        const double omega = is22 ? model->mode22.omegaRING_prec : mode->phase.omegaRING_prec;
+        if(mode->is_zero_by_symmetry || !(alpha > 0.0)) continue;
+        damping_time = fmax(damping_time, mass / alpha);
+        omega_max = fmax(omega_max, fabs(omega) / mass);
+    }
+    if(!(damping_time > 0.0) && model->mode22.alpha1RD > 0.0)
+        damping_time = mass / model->mode22.alpha1RD;
+    anchor = fmax(bounds[0], fmin(bounds[2], tc + ceil(stencil + 10.0*damping_time)));
+    fixed->reference_time = malloc(TPHM_FIXED_KNOT_CAPACITY * sizeof(double));
+    if(fixed->reference_time == NULL) return 2;
+    fixed->n = 0;
+    t = anchor;
+    while(t > bounds[0])
+    {
+        const double lookback = tc - t;
+        if(t < bounds[1] && tphm_append_knot(fixed->reference_time, &fixed->n, t))
+            return 3;
+        if(lookback < dense_before)
+            step = fmin(floor_step, dense_before - lookback);
+        else if(lookback < break_time)
+            step = floor_step + (break_step - floor_step) *
+                                (lookback - dense_before) / (break_time - dense_before);
+        else
+            step = break_step * pow(lookback / break_time, 3.0/8.0);
+        if(spin_power_step > 0.0 && lookback >= dense_before)
+        {
+            /* The integrated leading SO phase is linear in lookback^(3/8). */
+            const double earlier = pow(pow(lookback, 3.0/8.0) + spin_power_step, 8.0/3.0);
+            step = fmin(step, fmax(floor_step, earlier-lookback));
+        }
+        t = fmax(bounds[0], t - fmin(step, early_cap));
+    }
+    if(tphm_append_knot(fixed->reference_time, &fixed->n, bounds[0])) return 3;
+    for(i=0; i<fixed->n/2; i++)
+    {
+        const int j = fixed->n-1-i;
+        t = fixed->reference_time[i];
+        fixed->reference_time[i] = fixed->reference_time[j];
+        fixed->reference_time[j] = t;
+    }
+    t = anchor;
+    step = floor_step;
+    while(t < bounds[1])
+    {
+        const double phase_cap = omega_max > 0.0 ? 100.0 / omega_max : tail_cap;
+        step = fmin(fmax(floor_step, fmin(tail_cap, phase_cap)), 1.2*step);
+        t = fmin(bounds[1], t + step);
+        if(t < bounds[1] && tphm_append_knot(fixed->reference_time, &fixed->n, t))
+            return 3;
+    }
+    if(tphm_append_knot(fixed->reference_time, &fixed->n, bounds[1])) return 3;
+    if((null_option == NULL || atoi(null_option) != 0) &&
+       thm_refine_preplanned_response_nulls(model, tc, bounds[1], generation,
+           &fixed->reference_time, &fixed->n, TPHM_FIXED_KNOT_CAPACITY) != 0)
+        return 4;
+    fixed->output_time = malloc((size_t)fixed->n * sizeof(double));
+    double *mapped = malloc((size_t)fixed->n * sizeof(double));
+    if(fixed->output_time == NULL || mapped == NULL)
+    {
+        free(mapped);
+        return 2;
+    }
+    memcpy(fixed->output_time, fixed->reference_time, (size_t)fixed->n * sizeof(double));
+    for(pass=0; pass<2; pass++)
+    {
+        if(thm_reference_spacecraft_times_context(context, workspace, fixed->n,
+               fixed->output_time, latitude, longitude, mapped) != 0)
+        {
+            free(mapped);
+            return 1;
+        }
+        for(i=0; i<fixed->n; i++)
+            fixed->output_time[i] += fixed->reference_time[i] - mapped[i];
+    }
+    free(mapped);
+    fixed->output_time[0] = start;
+    fixed->output_time[fixed->n-1] = stop;
+    return 0;
+}
+
 
 static int tphm_build_shared_euler_cache(
     const THMObservationContext *context,
@@ -1432,12 +1659,14 @@ static void tphm_early_response_cache_free(TPHMEarlyResponseCache *cache)
     memset(cache, 0, sizeof(*cache));
 }
 
-static int tphm_evaluate_carrier_references(
+static int tphm_evaluate_carrier_phase_data(
     PhenomTPHMTDISource *source,
     int selected_carrier,
     int n,
     const double *time,
-    double complex *reference)
+    int phase_only,
+    double complex *reference,
+    double *phase)
 {
     double *tau = NULL, *phi22 = NULL;
     IMRPhenomTHMModeSample *samples = NULL;
@@ -1500,7 +1729,9 @@ static int tphm_evaluate_carrier_references(
             for(i=0; i<n; i++)
             {
                 size_t q = (size_t)k*(size_t)n+(size_t)i;
-                reference[q] = source->strain_scale*conj(samples[q].hlm);
+                if(phase != NULL) phase[q] = samples[q].phase;
+                reference[q] = phase_only ? cexp(I*samples[q].phase) :
+                    source->strain_scale*conj(samples[q].hlm);
             }
         }
     }
@@ -1516,7 +1747,9 @@ static int tphm_evaluate_carrier_references(
                 status = 40+status;
                 goto cleanup;
             }
-            reference[i] = source->strain_scale*conj(samples[i].hlm);
+            reference[i] = phase_only ? cexp(I*samples[i].phase) :
+                source->strain_scale*conj(samples[i].hlm);
+            if(phase != NULL) phase[i] = samples[i].phase;
         }
     }
     status = 0;
@@ -1528,33 +1761,74 @@ cleanup:
     return status;
 }
 
+static int tphm_evaluate_carrier_references(
+    PhenomTPHMTDISource *source, int selected_carrier, int n, const double *time,
+    int phase_only, double complex *reference)
+{
+    return tphm_evaluate_carrier_phase_data(source, selected_carrier, n, time,
+                                           phase_only, reference, NULL);
+}
+
+static int tphm_envelope_references(
+    PhenomTPHMTDISource *source, const TPHMComplexEnvelopeCache *cache,
+    int selected_carrier, int n, const double *time, int phase_only,
+    double complex *reference)
+{
+    int k, i;
+    if(cache == NULL || cache->phase_spline == NULL)
+        return tphm_evaluate_carrier_references(source, selected_carrier, n,
+                                                time, phase_only, reference);
+    if(time[0] < cache->time[0] || time[n-1] > cache->time[cache->n-1])
+        return 1;
+    for(k=0; k<(selected_carrier < 0 ? cache->ncarriers : 1); k++)
+    {
+        int mode = selected_carrier < 0 ? k : selected_carrier;
+        gsl_interp_accel_reset(cache->phase_acc[mode]);
+        for(i=0; i<n; i++)
+        {
+            double phase = gsl_spline_eval(cache->phase_spline[mode], time[i], cache->phase_acc[mode]);
+            reference[(size_t)k*(size_t)n+(size_t)i] = cos(phase)+I*sin(phase);
+        }
+    }
+    return 0;
+}
+
+static double tphm_envelope_coordinate(double lookback, double crossing,
+                                       double cross_power, double far_dt, double scale)
+{
+    if(lookback >= crossing) return (lookback-crossing)/far_dt;
+    return (pow(lookback, 3.0/8.0)-cross_power)/((3.0/8.0)*scale);
+}
+
 static int tphm_build_complex_envelope_cache(
     const THMObservationContext *context,
     PhenomTPHMTDISource *source,
     const TPHMSharedEulerCache *euler,
     int nspec,
     const TPHMNarrowBlockSpec *spec,
-    TPHMComplexEnvelopeCache *cache)
+    const TPHMFixedResponseGrid *fixed,
+    double fixed_output_stop,
+    double endpoint_source_stop, TPHMComplexEnvelopeCache *cache)
 {
     const double delay_margin = 500.0+
         (thm_observation_tdi_generation(context) == 2 ? 8.0 : 4.0)*
         THM_TDI_LARM_NOMINAL_SECONDS;
     const char *far_dt_text = getenv("TPHM_COMPLEX_ENVELOPE_DT");
-    /* The twist-up envelope is much slower than the parent carrier.  This
-     * conservative far-inspiral default sits on the accuracy plateau for the
-     * one-year reference source; the near-merger cadence remains mass-scaled. */
+    const char *spin_orbit_text = getenv("TPHM_SPIN_ORBIT_ENVELOPE");
     double far_dt = 20000.0;
-    double near_dt, plunge_dt, zone_near, zone_plunge;
+    double near_dt, plunge_dt, zone_near, zone_plunge, far_stop, knot_count;
+    double scale = 0.0, crossing = 0.0, cross_power = 0.0, first = 0.0, last = 0.0;
     double lo = HUGE_VAL, hi = -HUGE_VAL, t;
     double complex *plus = NULL, *cross = NULL, *reference = NULL;
+    double *phase = NULL;
     double *value[4] = {NULL, NULL, NULL, NULL};
-    int capacity, n = 0, nc, b, i, k, status = 0;
+    int capacity, nfar = 0, n = 0, nc, b, i, k, status = 0;
 
-    if(source == NULL || euler == NULL || nspec < 1 || spec == NULL ||
+    if(source == NULL || (euler == NULL && fixed == NULL) || nspec < 1 || spec == NULL ||
        cache == NULL)
         return 1;
     tphm_complex_envelope_cache_free(cache);
-    if(far_dt_text != NULL)
+    if(far_dt_text != NULL && fixed == NULL)
     {
         double requested = strtod(far_dt_text, NULL);
         if(isfinite(requested) && requested > 0.0) far_dt = requested;
@@ -1575,18 +1849,53 @@ static int tphm_build_complex_envelope_cache(
         if(block_lo < lo) lo = block_lo;
         if(block_hi > hi) hi = block_hi;
     }
-    if(lo < euler->time_start) lo = euler->time_start;
-    if(hi > euler->time_stop) hi = euler->time_stop;
+    if(fixed == NULL)
+    {
+        if(lo < euler->time_start) lo = euler->time_start;
+        if(hi > euler->time_stop) hi = euler->time_stop;
+    }
+    else if(isfinite(fixed_output_stop))
+        hi = fmax(hi, fmin(fixed_output_stop+delay_margin, endpoint_source_stop));
     if(!(hi > lo)) return 2;
-    capacity =
-        (int)ceil(fmax(0.0, fmin(hi, zone_near)-lo)/far_dt)+
-        (int)ceil(fmax(0.0, fmin(hi, zone_plunge)-
-                       fmax(lo, zone_near))/near_dt)+
-        (int)ceil(fmax(0.0, hi-fmax(lo, zone_plunge))/plunge_dt)+16;
-    if(capacity < 16) capacity = 16;
+    far_stop = fmin(hi, zone_near);
+    if(far_stop > lo && tphm_has_in_plane_spin(source) &&
+       (spin_orbit_text == NULL || atoi(spin_orbit_text) != 0))
+    {
+        const double tc = source->coalescence_time;
+        /* Integrate the tighter of the far cadence ceiling and the leading
+         * SO rate limit, 0.25 rad per interval. Leave the late grid alone. */
+        scale = tphm_spin_orbit_step_scale(source->total_mass, source->eta, 0.25);
+        crossing = pow(far_dt/scale, 8.0/5.0);
+        if(tc-far_stop < crossing)
+        {
+            cross_power = pow(crossing, 3.0/8.0);
+            first = tphm_envelope_coordinate(tc-lo, crossing, cross_power, far_dt, scale);
+            last = tphm_envelope_coordinate(tc-far_stop, crossing, cross_power, far_dt, scale);
+            knot_count = fmax(1.0, ceil(first-last));
+            if(knot_count >= INT_MAX-16) return 7;
+            nfar = (int)knot_count;
+        }
+    }
+    knot_count = (nfar > 0 ? nfar : ceil(fmax(0.0, far_stop-lo)/far_dt))+
+        ceil(fmax(0.0, fmin(hi, zone_plunge)-fmax(lo, zone_near))/near_dt)+
+        ceil(fmax(0.0, hi-fmax(lo, zone_plunge))/plunge_dt)+16;
+    if(knot_count >= INT_MAX || (fixed != NULL && nfar >= TPHM_FIXED_KNOT_CAPACITY-1))
+        return 7;
+    capacity = fixed != NULL ? TPHM_FIXED_KNOT_CAPACITY : (int)knot_count;
     cache->time = calloc((size_t)capacity, sizeof(*cache->time));
     if(cache->time == NULL) return 3;
     t = lo;
+    if(nfar > 0)
+    {
+        for(i=0; i<nfar; i++)
+        {
+            const double coord = first+(last-first)*(double)i/(double)nfar;
+            const double lookback = coord >= 0.0 ? crossing+far_dt*coord :
+                pow(cross_power+(3.0/8.0)*scale*coord, 8.0/3.0);
+            cache->time[n++] = i == 0 ? lo : source->coalescence_time-lookback;
+        }
+        t = far_stop;
+    }
     while(t < hi && n < capacity-1)
     {
         double step;
@@ -1599,7 +1908,36 @@ static int tphm_build_complex_envelope_cache(
         if(cache->time[n-1] < zone_plunge && t > zone_plunge)
             t = zone_plunge;
     }
+    if(t < hi) goto grid_error;
     cache->time[n++] = hi;
+    if(fixed != NULL)
+    {
+        int unique = 0;
+        if(thm_append_preplanned_intrinsic_grid(&source->waveform.carrier,
+               source->coalescence_time, lo, hi, cache->time, &n, capacity))
+            goto grid_error;
+        for(i=0; i<fixed->n; i++)
+        {
+            const double knot = fixed->output_time[i];
+            const double u = fixed->reference_time[i];
+            const double left = i > 0 ? u - fixed->reference_time[i-1] : 0.0;
+            const double right = i+1 < fixed->n ? fixed->reference_time[i+1] - u : 0.0;
+            if(knot > lo && knot < hi && (left < 10000.0-1.0e-6 || right < 10000.0-1.0e-6) &&
+               tphm_append_knot(cache->time, &n, knot))
+                goto grid_error;
+        }
+        qsort(cache->time, (size_t)n, sizeof(double), tphm_double_compare);
+        for(i=0; i<n; i++)
+        {
+            const double time = cache->time[i];
+            const double tolerance = 32.0*DBL_EPSILON*fmax(1.0, fabs(time));
+            if(unique == 0 || time - cache->time[unique-1] > tolerance)
+                cache->time[unique++] = time;
+        }
+        n = unique;
+        cache->time[0] = lo;
+        cache->time[n-1] = hi;
+    }
     if(n < 5)
     {
         status = 4;
@@ -1627,6 +1965,17 @@ static int tphm_build_complex_envelope_cache(
     plus = calloc((size_t)nc*(size_t)n, sizeof(*plus));
     cross = calloc((size_t)nc*(size_t)n, sizeof(*cross));
     reference = calloc((size_t)nc*(size_t)n, sizeof(*reference));
+    if(fixed != NULL)
+    {
+        phase = calloc((size_t)nc*(size_t)n, sizeof(*phase));
+        cache->phase_spline = calloc((size_t)nc, sizeof(*cache->phase_spline));
+        cache->phase_acc = calloc((size_t)nc, sizeof(*cache->phase_acc));
+        if(phase == NULL || cache->phase_spline == NULL || cache->phase_acc == NULL)
+        {
+            status = 5;
+            goto cleanup;
+        }
+    }
     for(i=0; i<4; i++) value[i] = calloc((size_t)n, sizeof(*value[i]));
     if(cache->plus_real_spline == NULL ||
        cache->plus_imag_spline == NULL ||
@@ -1642,15 +1991,17 @@ static int tphm_build_complex_envelope_cache(
         goto cleanup;
     }
 
-    status = tphm_cached_all_carrier_polarizations(
-        source, euler, n, cache->time, plus, cross);
+    status = fixed != NULL ?
+        tphm_evaluate_carrier_polarization_arrays(source, n, cache->time, plus, cross,
+                                                  NULL, NULL, NULL, NULL) :
+        tphm_cached_all_carrier_polarizations(source, euler, n, cache->time, plus, cross);
     if(status != 0)
     {
         status = 10+status;
         goto cleanup;
     }
-    status = tphm_evaluate_carrier_references(
-        source, -1, n, cache->time, reference);
+    status = tphm_evaluate_carrier_phase_data(
+        source, -1, n, cache->time, fixed != NULL, reference, phase);
     if(status != 0)
     {
         status = 20+status;
@@ -1659,11 +2010,23 @@ static int tphm_build_complex_envelope_cache(
 
     for(k=0; k<nc; k++)
     {
+        if(fixed != NULL)
+        {
+            cache->phase_spline[k] = gsl_spline_alloc(gsl_interp_akima, (size_t)n);
+            cache->phase_acc[k] = gsl_interp_accel_alloc();
+            if(cache->phase_spline[k] == NULL || cache->phase_acc[k] == NULL ||
+               gsl_spline_init(cache->phase_spline[k], cache->time, &phase[(size_t)k*(size_t)n],
+                               (size_t)n) != GSL_SUCCESS)
+            {
+                status = 6;
+                goto cleanup;
+            }
+        }
         for(i=0; i<n; i++)
         {
             size_t q = (size_t)k*(size_t)n+(size_t)i;
             double magnitude = cabs(reference[q]);
-            double complex phasor = magnitude > 1.0e-300 ?
+            double complex phasor = fixed != NULL ? reference[q] : magnitude > 1.0e-300 ?
                                     reference[q]/magnitude : 1.0;
             double complex plus_envelope = plus[q]*conj(phasor);
             double complex cross_envelope = cross[q]*conj(phasor);
@@ -1706,10 +2069,15 @@ static int tphm_build_complex_envelope_cache(
         }
     }
     status = 0;
+    goto cleanup;
+
+grid_error:
+    status = 7;
 
 cleanup:
     for(i=0; i<4; i++) free(value[i]);
     free(reference);
+    free(phase);
     free(cross);
     free(plus);
     if(status != 0) tphm_complex_envelope_cache_free(cache);
@@ -1746,7 +2114,7 @@ static int tphm_envelope_carrier_polarizations(
     reference = calloc((size_t)n, sizeof(*reference));
     if(reference == NULL) return 3;
     status = tphm_evaluate_carrier_references(
-        source, k, n, source_time, reference);
+        source, k, n, source_time, 0, reference);
     if(status != 0)
     {
         status = 10+status;
@@ -1822,8 +2190,8 @@ static int tphm_all_envelope_carrier_polarizations(
     }
     reference = calloc((size_t)nfamilies*(size_t)n, sizeof(*reference));
     if(reference == NULL) return 3;
-    status = tphm_evaluate_carrier_references(
-        cached->source, -1, n, source_time, reference);
+    status = tphm_envelope_references(
+        cached->source, envelope, -1, n, source_time, 0, reference);
     if(status != 0)
     {
         status = 10+status;
@@ -1839,7 +2207,7 @@ static int tphm_all_envelope_carrier_polarizations(
         {
             size_t q = (size_t)k*(size_t)n+(size_t)i;
             double magnitude = cabs(reference[q]);
-            double complex phasor = magnitude > 1.0e-300 ?
+            double complex phasor = envelope->phase_spline != NULL ? reference[q] : magnitude > 1.0e-300 ?
                                     reference[q]/magnitude : 1.0;
             double complex plus_envelope =
                 gsl_spline_eval(envelope->plus_real_spline[k],
@@ -1864,6 +2232,33 @@ static int tphm_all_envelope_carrier_polarizations(
 cleanup:
     free(reference);
     return status;
+}
+
+static int tphm_summed_envelope_polarizations(
+    void *userdata, int n, const double *time, double complex *plus, double complex *cross)
+{
+    const TPHMComplexEnvelopeCache *cache = userdata;
+    if(n < 1 || cache == NULL || cache->phase_spline == NULL ||
+       time[0] < cache->time[0] || time[n-1] > cache->time[cache->n-1])
+        return 2;
+    memset(plus, 0, (size_t)n*sizeof(*plus));
+    memset(cross, 0, (size_t)n*sizeof(*cross));
+    for(int k=0; k<cache->ncarriers; k++)
+    {
+        for(int i=0; i<n; i++)
+        {
+            double t = time[i];
+            double phase = gsl_spline_eval(cache->phase_spline[k], t, cache->phase_acc[k]);
+            double complex phasor = cos(phase)+I*sin(phase);
+            double re_p = gsl_spline_eval(cache->plus_real_spline[k], t, cache->plus_real_acc[k]);
+            double im_p = gsl_spline_eval(cache->plus_imag_spline[k], t, cache->plus_imag_acc[k]);
+            double re_c = gsl_spline_eval(cache->cross_real_spline[k], t, cache->cross_real_acc[k]);
+            double im_c = gsl_spline_eval(cache->cross_imag_spline[k], t, cache->cross_imag_acc[k]);
+            plus[i] += phasor*(re_p+I*im_p);
+            cross[i] += phasor*(re_c+I*im_c);
+        }
+    }
+    return 0;
 }
 
 static int tphm_interpolate_carrier_references(
@@ -2176,6 +2571,7 @@ static int tphm_build_early_response_cache(
     double endpoint_start,
     double endpoint_rise,
     const TPHMComplexEnvelopeCache *envelope,
+    const TPHMFixedResponseGrid *fixed,
     TPHMEarlyResponseCache *cache)
 {
     TPHMEnvelopeFamilyEvaluator envelope_evaluator;
@@ -2209,20 +2605,28 @@ static int tphm_build_early_response_cache(
             fine_dt = fmin(coarse_dt, requested);
     }
     if(fine_dt < grid->sample_dt) fine_dt = grid->sample_dt;
-    capacity = (int)ceil((fine_start-time_start)/coarse_dt)+
+    capacity = fixed != NULL ? fixed->n : (int)ceil((fine_start-time_start)/coarse_dt)+
                (int)ceil((endpoint_start+endpoint_rise-fine_start)/fine_dt)+8;
     if(capacity < 8) capacity = 8;
     cache->time = calloc((size_t)capacity, sizeof(*cache->time));
     if(cache->time == NULL) return 2;
-    n = 0;
-    t = time_start;
-    while(t < endpoint_start+endpoint_rise && n < capacity-1)
+    if(fixed != NULL)
     {
-        cache->time[n++] = t;
-        t += t < fine_start ? coarse_dt : fine_dt;
-        if(t > fine_start && cache->time[n-1] < fine_start) t = fine_start;
+        n = fixed->n;
+        memcpy(cache->time, fixed->output_time, (size_t)n*sizeof(double));
     }
-    cache->time[n++] = endpoint_start+endpoint_rise;
+    else
+    {
+        n = 0;
+        t = time_start;
+        while(t < endpoint_start+endpoint_rise && n < capacity-1)
+        {
+            cache->time[n++] = t;
+            t += t < fine_start ? coarse_dt : fine_dt;
+            if(t > fine_start && cache->time[n-1] < fine_start) t = fine_start;
+        }
+        cache->time[n++] = endpoint_start+endpoint_rise;
+    }
     if(n < 5)
     {
         status = 3;
@@ -2267,8 +2671,11 @@ static int tphm_build_early_response_cache(
         status = 10+status;
         goto cleanup;
     }
-    status = tphm_evaluate_carrier_references(source, -1, n,
-                                               cache->time, reference);
+    status = thm_reference_spacecraft_times_context(
+        context, workspace, n, cache->time, ecliptic_latitude,
+        ecliptic_longitude, real_value);
+    if(status == 0)
+        status = tphm_envelope_references(source, envelope, -1, n, real_value, 1, reference);
     if(status != 0)
     {
         if(getenv("TPHM_TDI_DEBUG") != NULL)
@@ -2285,11 +2692,8 @@ static int tphm_build_early_response_cache(
             for(i=0; i<n; i++)
             {
                 size_t index = (size_t)k*(size_t)n+(size_t)i;
-                double magnitude = cabs(reference[index]);
-                double complex phasor = magnitude > 1.0e-300 ?
-                    reference[index]/magnitude : 1.0;
                 double complex response_envelope =
-                    channel[ch][index]*conj(phasor);
+                    channel[ch][index]*conj(reference[index]);
                 real_value[i] = creal(response_envelope);
                 imag_value[i] = cimag(response_envelope);
             }
@@ -2323,9 +2727,46 @@ cleanup:
     return status;
 }
 
+typedef struct
+{
+    gsl_fft_complex_wavetable *table[21];
+    gsl_fft_complex_workspace *work[21];
+} TPHMBlockFFTCache;
+
+static void tphm_block_fft_cache_free(TPHMBlockFFTCache *cache)
+{
+    for(int i=0; i<21; i++)
+    {
+        if(cache->table[i] != NULL) gsl_fft_complex_wavetable_free(cache->table[i]);
+        if(cache->work[i] != NULL) gsl_fft_complex_workspace_free(cache->work[i]);
+    }
+}
+
+static int tphm_forward_block_fft(TPHMBlockFFTCache *cache, double *fft, int nfft)
+{
+    if(nfft >= 4096 && nfft <= (1 << 20))
+    {
+        int power = 0;
+        for(int n=nfft; n>1; n>>=1) power++;
+        if(cache->table[power] == NULL)
+            cache->table[power] = gsl_fft_complex_wavetable_alloc((size_t)nfft);
+        if(cache->work[power] == NULL)
+            cache->work[power] = gsl_fft_complex_workspace_alloc((size_t)nfft);
+        if(cache->table[power] != NULL && cache->work[power] != NULL)
+            return gsl_fft_complex_forward(fft, 1, (size_t)nfft,
+                                            cache->table[power], cache->work[power]);
+    }
+    return gsl_fft_complex_radix2_forward(fft, 1, (size_t)nfft);
+}
+
 static int tphm_build_fast_carrier_block(
+    const THMObservationContext *context,
+    THMWorkerWorkspace *workspace,
+    double ecliptic_latitude,
+    double ecliptic_longitude,
     PhenomTPHMTDISource *source,
     const TPHMEarlyResponseCache *cache,
+    const TPHMComplexEnvelopeCache *envelope,
     int carrier_index,
     int nfft,
     double sample_start,
@@ -2335,13 +2776,15 @@ static int tphm_build_fast_carrier_block(
     double rise_end,
     double fall_start,
     double fall_end,
+    TPHMBlockFFTCache *fft_cache,
+    double *fft_seconds,
     THMComplexTDIFFTBlock *block)
 {
     double *time = NULL;
     double complex *reference = NULL;
-    int eval_stop, neval, i, ch, status;
+    int eval_start, eval_stop, neval, i, ch, status;
 
-    if(source == NULL || cache == NULL || block == NULL || nfft < 2 ||
+    if(source == NULL || cache == NULL || block == NULL || nfft < 2 || (nfft & (nfft-1)) != 0 ||
        carrier_index < 0 || carrier_index >= cache->ncarriers)
         return 1;
     eval_stop = nfft;
@@ -2350,66 +2793,68 @@ static int tphm_build_fast_carrier_block(
         eval_stop = (int)ceil((fall_end-sample_start)/sample_dt)+1;
         if(eval_stop > nfft) eval_stop = nfft;
     }
-    if(eval_stop < 2) return 2;
-    neval = eval_stop;
-    time = calloc((size_t)neval, sizeof(*time));
-    reference = calloc((size_t)neval, sizeof(*reference));
+    eval_start = (int)fmax(0.0, ceil((cache->time[0]-sample_start)/sample_dt));
+    eval_stop = (int)fmin(eval_stop,
+        floor((cache->time[cache->n-1]-sample_start)/sample_dt)+1.0);
+    neval = eval_stop > eval_start ? eval_stop-eval_start : 0;
+    if(neval > 0)
+    {
+        time = calloc((size_t)neval, sizeof(*time));
+        reference = calloc((size_t)neval, sizeof(*reference));
+    }
     thm_complex_tdi_fft_block_free(block);
     for(ch=0; ch<3; ch++)
         block->fft[ch] = calloc((size_t)(2*nfft), sizeof(*block->fft[ch]));
-    if(time == NULL || reference == NULL || block->fft[0] == NULL ||
+    if((neval > 0 && (time == NULL || reference == NULL)) || block->fft[0] == NULL ||
        block->fft[1] == NULL || block->fft[2] == NULL)
     {
         status = 3;
         goto cleanup;
     }
-    for(i=0; i<neval; i++) time[i] = sample_start+sample_dt*(double)i;
-    status = tphm_evaluate_carrier_references(source, carrier_index,
-                                               neval, time, reference);
-    if(status != 0)
+    if(neval > 0)
     {
-        status = 10+status;
-        goto cleanup;
+        for(i=0; i<neval; i++) time[i] = sample_start+sample_dt*(double)(i+eval_start);
+        status = thm_reference_spacecraft_times_context(
+            context, workspace, neval, time, ecliptic_latitude, ecliptic_longitude, time);
+        if(status == 0)
+            status = tphm_envelope_references(source, envelope, carrier_index, neval, time, 1, reference);
+        if(status != 0)
+        {
+            status = 10+status;
+            goto cleanup;
+        }
     }
-    for(i=0; i<nfft; i++)
+    for(i=eval_start; i<eval_stop; i++)
     {
         double t = sample_start+sample_dt*(double)i;
         double weight = 1.0;
-        double phase = 2.0*M_PI*heterodyne_frequency*(t-sample_start);
-        double complex demod = cos(phase)-I*sin(phase);
+        double phase;
+        double complex carrier;
+        if(t < cache->time[0] || t > cache->time[cache->n-1]) continue;
         if(rise_end > rise_start)
             weight *= tphm_smooth_step(t, rise_start, rise_end);
         if(fall_end > fall_start)
             weight *= 1.0-tphm_smooth_step(t, fall_start, fall_end);
+        if(weight == 0.0) continue;
+        phase = 2.0*M_PI*heterodyne_frequency*(t-sample_start);
+        carrier = ((sample_dt*weight)*reference[i-eval_start])*(cos(phase)-I*sin(phase));
         for(ch=0; ch<3; ch++)
         {
-            double complex value = 0.0;
-            if(i < neval && t >= cache->time[0] &&
-               t <= cache->time[cache->n-1])
-            {
-                int q = ch*cache->ncarriers+carrier_index;
-                double re = gsl_spline_eval(cache->real_spline[q], t,
-                                             cache->real_acc[q]);
-                double im = gsl_spline_eval(cache->imag_spline[q], t,
-                                             cache->imag_acc[q]);
-                double magnitude = cabs(reference[i]);
-                double complex phasor = magnitude > 1.0e-300 ?
-                    reference[i]/magnitude : 1.0;
-                value = weight*phasor*(re+I*im)*demod;
-            }
+            int q = ch*cache->ncarriers+carrier_index;
+            double re = gsl_spline_eval(cache->real_spline[q], t, cache->real_acc[q]);
+            double im = gsl_spline_eval(cache->imag_spline[q], t, cache->imag_acc[q]);
+            double complex value = carrier*(re+I*im);
             block->fft[ch][2*i] = creal(value);
             block->fft[ch][2*i+1] = cimag(value);
         }
     }
+    clock_t fft_start = clock();
     for(ch=0; ch<3; ch++)
     {
-        gsl_fft_complex_radix2_forward(block->fft[ch], 1, (size_t)nfft);
-        for(i=0; i<nfft; i++)
-        {
-            block->fft[ch][2*i] *= sample_dt;
-            block->fft[ch][2*i+1] *= sample_dt;
-        }
+        status = tphm_forward_block_fft(fft_cache, block->fft[ch], nfft);
+        if(status != GSL_SUCCESS) goto cleanup;
     }
+    *fft_seconds += (double)(clock()-fft_start)/(double)CLOCKS_PER_SEC;
     block->nfft = nfft;
     block->sample_start = sample_start;
     block->sample_dt = sample_dt;
@@ -2444,6 +2889,9 @@ int phenom_tphm_build_narrow_partition_context(
     TPHMEarlyResponseCache response_cache;
     TPHMSharedEulerCache euler_cache;
     TPHMComplexEnvelopeCache envelope_cache;
+    TPHMBlockFFTCache fft_cache = {0};
+    TPHMFixedResponseGrid fixed = {0, NULL, NULL};
+    TPHMRingdownCutoff cutoff = {0};
     TPHMCachedEvaluationTiming evaluation_timing;
     TPHMNarrowBlockSpec *specs = NULL;
     double *track_time = NULL, *fcenter = NULL, *flow = NULL, *fhigh = NULL;
@@ -2452,6 +2900,7 @@ int phenom_tphm_build_narrow_partition_context(
     int nspec = 0, spec_capacity = 0;
     int start_pixel, endpoint_pixel, roll_pixels;
     clock_t stage_start;
+    double nominal_fall_start, nominal_fall_end;
     const char *post_tdi_envelope_option =
         getenv("TPHM_POST_TDI_ENVELOPE_GROUPS");
     const int use_factorized_early_response =
@@ -2464,6 +2913,13 @@ int phenom_tphm_build_narrow_partition_context(
         tphm_complex_envelope_groups_override >= 0 ?
         tphm_complex_envelope_groups_override :
         (envelope_option != NULL && atoi(envelope_option) != 0);
+    const char *fixed_option = getenv("TPHM_FIXED_GRIDS");
+    const int use_fixed_grids = fixed_option != NULL ? atoi(fixed_option) != 0 :
+        (use_factorized_early_response && source != NULL &&
+         source->waveform.merger_reconstruction != IMRPHENOMTPHM_RECONSTRUCTION_LAL_COMPATIBLE);
+    const char *cached_endpoint_option = getenv("TPHM_CACHED_ENDPOINT");
+    const int use_cached_endpoint = use_fixed_grids &&
+        (cached_endpoint_option == NULL || atoi(cached_endpoint_option) != 0);
 
     memset(&response_cache, 0, sizeof(response_cache));
     memset(&euler_cache, 0, sizeof(euler_cache));
@@ -2477,9 +2933,25 @@ int phenom_tphm_build_narrow_partition_context(
        block_roll_seconds <= 0.0)
         return 1;
     if(thm_observation_wdm_grid_info(context, &grid) != 0) return 2;
+    if(use_fixed_grids && (!use_factorized_early_response ||
+       source->waveform.merger_reconstruction == IMRPHENOMTPHM_RECONSTRUCTION_LAL_COMPATIBLE))
+        return 2;
     if(time_start < 0.0 || time_stop >
        grid.time_pixel_dt*(double)grid.time_pixels)
         return 3;
+    if(fabs(time_stop-(source->coalescence_time+500.0+1000.0*source->total_mass))
+       <= grid.sample_dt)
+    {
+        nominal_fall_start = time_stop;
+        nominal_fall_end = time_stop+grid.sample_dt;
+    }
+    else
+    {
+        nominal_fall_start = fmax(endpoint_start+endpoint_rise, time_stop-block_roll_seconds);
+        nominal_fall_end = time_stop;
+    }
+    tphm_ringdown_cutoff(context, workspace, source, ecliptic_latitude,
+        ecliptic_longitude, nominal_fall_start, grid.sample_dt, &cutoff);
     phenom_tphm_partition_plan_free(plan);
     nc = source->waveform.ncarriers;
     stage_start = clock();
@@ -2725,9 +3197,18 @@ int phenom_tphm_build_narrow_partition_context(
         (double)(clock()-stage_start)/(double)CLOCKS_PER_SEC;
 
     stage_start = clock();
-    failure_stage = "shared Euler cache";
-    status = tphm_build_shared_euler_cache(context, source, nspec, specs,
-                                            &euler_cache);
+    if(use_fixed_grids)
+    {
+        failure_stage = "fixed response grid";
+        status = tphm_build_fixed_response_grid(context, workspace, source,
+            ecliptic_latitude, ecliptic_longitude, time_start,
+            endpoint_start+endpoint_rise, time_stop, &fixed);
+    }
+    else
+    {
+        failure_stage = "shared Euler cache";
+        status = tphm_build_shared_euler_cache(context, source, nspec, specs, &euler_cache);
+    }
     if(status != 0)
     {
         status = 60+status;
@@ -2742,7 +3223,9 @@ int phenom_tphm_build_narrow_partition_context(
         stage_start = clock();
         failure_stage = "complex envelope cache";
         status = tphm_build_complex_envelope_cache(
-            context, source, &euler_cache, nspec, specs, &envelope_cache);
+            context, source, &euler_cache, nspec, specs, use_fixed_grids ? &fixed : NULL,
+            use_cached_endpoint ? time_stop+4.0*grid.sample_dt : INFINITY,
+            cutoff.source_stop, &envelope_cache);
         if(status != 0)
         {
             status = 70+status;
@@ -2751,6 +3234,7 @@ int phenom_tphm_build_narrow_partition_context(
         plan->envelope_cache_seconds =
             (double)(clock()-stage_start)/(double)CLOCKS_PER_SEC;
         plan->envelope_cache_samples = envelope_cache.n;
+        if(use_fixed_grids) plan->shared_dynamics_samples = envelope_cache.n;
         plan->used_complex_envelope_groups = 1;
     }
 
@@ -2762,7 +3246,7 @@ int phenom_tphm_build_narrow_partition_context(
             context, workspace, source, &grid,
             ecliptic_latitude, ecliptic_longitude,
             time_start, endpoint_start, endpoint_rise,
-            &envelope_cache, &response_cache);
+            &envelope_cache, use_fixed_grids ? &fixed : NULL, &response_cache);
         if(status != 0)
         {
             status = 50+status;
@@ -2795,12 +3279,14 @@ int phenom_tphm_build_narrow_partition_context(
         if(use_factorized_early_response)
         {
             status = tphm_build_fast_carrier_block(
-                source, &response_cache, block_spec->carrier_index,
+                context, workspace, ecliptic_latitude, ecliptic_longitude,
+                source, &response_cache, &envelope_cache, block_spec->carrier_index,
                 block_spec->nfft, block_spec->sample_start,
                 block_spec->sample_dt,
                 block_spec->heterodyne_frequency,
                 block_spec->rise_start, block_spec->rise_end,
-                block_spec->fall_start, block_spec->fall_end, &built);
+                block_spec->fall_start, block_spec->fall_end,
+                &fft_cache, &plan->early_fft_seconds, &built);
         }
         else if(use_complex_envelope_groups)
         {
@@ -2860,17 +3346,9 @@ int phenom_tphm_build_narrow_partition_context(
         failure_stage = "endpoint FFT";
         double endpoint_sample_start = floor(endpoint_start/
             grid.time_pixel_dt)*grid.time_pixel_dt;
-        double physical_waveform_stop = source->coalescence_time+500.0+
-                                        1000.0*source->total_mass;
-        /* A physical THM ringdown closes itself.  Retain the ordinary long
-         * falling taper only for diagnostic intervals that stop early. */
-        int natural_ringdown_endpoint =
-            fabs(time_stop-physical_waveform_stop) <= grid.sample_dt;
-        double fall_start = natural_ringdown_endpoint ? time_stop :
-            fmax(endpoint_start+endpoint_rise,
-                 time_stop-block_roll_seconds);
-        double fall_end = natural_ringdown_endpoint ?
-                          time_stop+grid.sample_dt : time_stop;
+        double fall_start = nominal_fall_start;
+        double fall_end = nominal_fall_end;
+        const int taper_source = isfinite(cutoff.output_stop);
         int support_pixels = (int)ceil((time_stop-endpoint_sample_start)/
                                       grid.time_pixel_dt);
         int K, nfft, m;
@@ -2899,15 +3377,38 @@ int phenom_tphm_build_narrow_partition_context(
         }
         nfft = K*grid.frequency_layers;
         thm_complex_tdi_fft_block_init(&endpoint);
+        if(taper_source)
+        {
+            fall_start = cutoff.output_stop;
+            fall_end = fall_start+grid.sample_dt;
+        }
         stage_start = clock();
-        status = thm_build_complex_tdi_fft_block_interpolated_context(
-            context, workspace,
-            phenom_tphm_complex_polarizations,
-            source,
-            ecliptic_latitude, ecliptic_longitude, nfft,
-            endpoint_sample_start, grid.sample_dt, 0.5*grid.sample_dt, 0.0,
-            endpoint_start, endpoint_start+endpoint_rise,
-            fall_start, fall_end, &endpoint);
+        status = 0;
+        if(use_cached_endpoint)
+        {
+            cutoff.evaluate = tphm_summed_envelope_polarizations;
+            cutoff.userdata = &envelope_cache;
+            status = thm_build_complex_tdi_fft_block_interpolated_context(
+                context, workspace, taper_source ? tphm_tapered_polarizations : cutoff.evaluate,
+                taper_source ? (void *)&cutoff : cutoff.userdata,
+                ecliptic_latitude, ecliptic_longitude, nfft,
+                endpoint_sample_start, grid.sample_dt, 0.5*grid.sample_dt, 0.0,
+                endpoint_start, endpoint_start+endpoint_rise,
+                fall_start, fall_end, &endpoint);
+            plan->used_cached_endpoint = status == 0;
+        }
+        if(!plan->used_cached_endpoint)
+        {
+            cutoff.evaluate = phenom_tphm_complex_polarizations;
+            cutoff.userdata = source;
+            status = thm_build_complex_tdi_fft_block_interpolated_context(
+                context, workspace, taper_source ? tphm_tapered_polarizations : cutoff.evaluate,
+                taper_source ? (void *)&cutoff : cutoff.userdata,
+                ecliptic_latitude, ecliptic_longitude, nfft,
+                endpoint_sample_start, grid.sample_dt, 0.5*grid.sample_dt, 0.0,
+                endpoint_start, endpoint_start+endpoint_rise,
+                fall_start, fall_end, &endpoint);
+        }
         if(status != 0)
         {
             status = 200+status;
@@ -2915,6 +3416,7 @@ int phenom_tphm_build_narrow_partition_context(
         }
         endpoint.frequency_start = plan->endpoint_frequency_start;
         endpoint.frequency_stop = plan->endpoint_frequency_stop;
+        endpoint.nonzero_end = nominal_fall_end;
         endpoint.carrier_index = -1;
         endpoint.is_endpoint = 1;
         if(!tphm_partition_plan_reserve(plan, plan->nblocks+1))
@@ -2935,6 +3437,9 @@ cleanup:
     if(status != 0 && getenv("TPHM_TDI_DEBUG") != NULL)
         fprintf(stderr, "TPHM_TDI_DEBUG plan failed in %s: %d\n",
                 failure_stage, status);
+    free(fixed.output_time);
+    free(fixed.reference_time);
+    tphm_block_fft_cache_free(&fft_cache);
     tphm_complex_envelope_cache_free(&envelope_cache);
     tphm_shared_euler_cache_free(&euler_cache);
     tphm_early_response_cache_free(&response_cache);

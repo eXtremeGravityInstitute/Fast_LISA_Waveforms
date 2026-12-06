@@ -42,15 +42,10 @@ from phenomthm_tdi_wdm import (
     folded_projection,
     generate_thm_tdi_wdm,
 )
-from phenomt22_wdm_post_tdi_response import (
-    Metrics,
-    _interpolate_response_component,
-    _metrics,
-    _monochromatic_response_basis,
-)
 from tdi2_response import monochromatic_tdi2_transfer
 from phenomt_tdi_wdm import (
     PI,
+    FSTAR,
     DEFAULT_WDM_BLEND_ENDPOINT,
     DEFAULT_WDM_BLEND_HALF_WIDTH_LAYERS,
     SHORTFFT_MERGER_TAPER_MARGIN_SECONDS,
@@ -59,6 +54,8 @@ from phenomt_tdi_wdm import (
     WDMChannel,
     WDMShape,
     _eval_cubic_spline_array,
+    _fast_response_jit,
+    _stack_spline_coefficients,
     apply_short_fft_threshold,
     ftran_spa_only,
     make_ap_spline,
@@ -66,6 +63,7 @@ from phenomt_tdi_wdm import (
     plan_endpoint_taper_flat_time,
     phitilde,
     prune_nonincreasing_frequency_samples,
+    sky_vectors,
     tdi_frequency_track,
     transform_plan,
     wdm_pixels_range,
@@ -73,6 +71,133 @@ from phenomt_tdi_wdm import (
     wdm_pixels_add_merger_frequency_tail,
     wdm_track,
 )
+
+
+@dataclass(frozen=True)
+class Metrics:
+    match: float
+    mismatch: float
+    power_ratio: float
+    relative_l2: float
+
+
+def _metrics(reference: np.ndarray, candidate: np.ndarray) -> Metrics:
+    reference_power = float(np.dot(reference, reference))
+    candidate_power = float(np.dot(candidate, candidate))
+    denominator = math.sqrt(reference_power * candidate_power)
+    match = (
+        float(np.dot(reference, candidate) / denominator)
+        if denominator > 0.0
+        else math.nan
+    )
+    relative_l2 = (
+        float(np.linalg.norm(candidate - reference) / math.sqrt(reference_power))
+        if reference_power > 0.0
+        else math.nan
+    )
+    return Metrics(
+        match,
+        1.0 - match,
+        candidate_power / reference_power if reference_power > 0.0 else math.nan,
+        relative_l2,
+    )
+
+
+def _paired_spline_evaluation(
+    spline: CubicSpline,
+    x: np.ndarray,
+    columns: np.ndarray | None = None,
+) -> np.ndarray:
+    """Evaluate selected columns of a vector-valued spline at paired x values."""
+
+    knots = spline.x
+    coefficients = spline.c
+    index = np.searchsorted(knots, x, side="right") - 1
+    index = np.clip(index, 0, knots.size - 2)
+    column = (
+        np.arange(x.size, dtype=np.int64)
+        if columns is None
+        else np.asarray(columns, dtype=np.int64)
+    )
+    dx = x - knots[index]
+    return (
+        (
+            coefficients[0, index, column] * dx
+            + coefficients[1, index, column]
+        )
+        * dx
+        + coefficients[2, index, column]
+    ) * dx + coefficients[3, index, column]
+
+
+def _interpolate_response_component(
+    nodes: np.ndarray,
+    response: np.ndarray,
+    target_frequency: np.ndarray,
+    time_columns: np.ndarray | None = None,
+) -> np.ndarray:
+    """Interpolate factored response amplitude and unwrapped phase in f."""
+
+    factors = np.sin(nodes / FSTAR) ** 2
+    factored = response / factors[:, np.newaxis]
+    amplitude = np.abs(factored)
+    phase = np.unwrap(np.angle(factored), axis=0)
+    amp_spline = CubicSpline(nodes, amplitude, axis=0)
+    phase_spline = CubicSpline(nodes, phase, axis=0)
+    amp_target = _paired_spline_evaluation(
+        amp_spline, target_frequency, time_columns
+    )
+    phase_target = _paired_spline_evaluation(
+        phase_spline, target_frequency, time_columns
+    )
+    return (
+        np.sin(target_frequency / FSTAR) ** 2
+        * amp_target
+        * np.exp(1j * phase_target)
+    )
+
+
+def _monochromatic_response_basis(
+    frequency_hz: float,
+    sample_times: np.ndarray,
+    source: SourceParams,
+    constellation_times: np.ndarray,
+    l_splines,
+    p_splines,
+    v_splines,
+    aplus: float,
+    across: float,
+) -> dict[str, np.ndarray]:
+    """Return raw complex X/Y/Z response to a unit monochromatic carrier."""
+
+    wave_times = np.asarray(constellation_times, dtype=np.float64)
+    amplitude = CubicSpline(wave_times, np.ones_like(wave_times))
+    phase = CubicSpline(wave_times, 2.0 * PI * frequency_hz * wave_times)
+    u, v, kv = sky_vectors(source)
+    eplus = np.ascontiguousarray(np.outer(v, v) - np.outer(u, u), dtype=np.float64)
+    ecross = np.ascontiguousarray(np.outer(u, v) + np.outer(v, u), dtype=np.float64)
+    raw = _fast_response_jit(
+        np.ascontiguousarray(sample_times, dtype=np.float64),
+        np.ascontiguousarray(l_splines[0].x, dtype=np.float64),
+        _stack_spline_coefficients(l_splines),
+        _stack_spline_coefficients(p_splines),
+        _stack_spline_coefficients(v_splines),
+        np.ascontiguousarray(amplitude.x, dtype=np.float64),
+        np.ascontiguousarray(amplitude.c, dtype=np.float64),
+        np.ascontiguousarray(phase.c, dtype=np.float64),
+        np.ascontiguousarray(kv, dtype=np.float64),
+        eplus,
+        ecross,
+        aplus,
+        across,
+        math.cos(2.0 * source.polarization),
+        math.sin(2.0 * source.polarization),
+    )
+    carrier = np.exp(1j * 2.0 * PI * frequency_hz * sample_times)
+    return {
+        channel: np.asarray((raw[index] - 1j * raw[index + 1]) / carrier)
+        for channel, index in (("X", 0), ("Y", 2), ("Z", 4))
+    }
 
 
 @dataclass(frozen=True)
@@ -563,7 +688,7 @@ def _combined_polarization_packets(
             np.arange(0, half + 1, dtype=np.float64) * dom, shape
         )[np.abs(base_n - half)]
         window[0] = 0.0
-        scale = math.sqrt(8.0 * PI / 15.0) / (
+        scale = math.sqrt(PI) / (
             float(packet_size) * shape.DT
         )
 
@@ -1040,7 +1165,7 @@ def generate_complete_tapestry(
     start = time.perf_counter()
     endpoint_tdi = _response_from_modes(
         endpoint_time, source, intrinsic, constellation,
-        extract_carrier_ap=False, tdi_generation=tdi_generation,
+        extract_carrier_ap=False, tdi_generation=tdi_generation, intrinsic_source=True,
     )
     taper = np.ones(endpoint_count, dtype=np.float64)
     if rise > 0.0:

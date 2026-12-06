@@ -2260,10 +2260,8 @@ void wdmtranF(int kx, int kw, double *phihf, double *data, double **wdmout, doub
 
     Nx = Nfx*Nt;
     
-    /* Match the frequency-domain Meyer normalization used by wd_viafreq and
-       the IMRPhenomT/FEW sparse transforms.  The older UCB path omitted this
-       conversion and was larger by sqrt(15/8). */
-    fac = sqrt(8.0/15.0)/sqrt((double)(Nx/2));
+    /* Physical Parseval normalization of the heterodyned Meyer packets. */
+    fac = 1.0/sqrt((double)(Nx/2));
     
     flag = 0;
     x = log2((double)(Nx));

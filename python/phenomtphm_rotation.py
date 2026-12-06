@@ -32,11 +32,7 @@ _FACTORIAL = np.asarray(
 
 
 @njit(cache=True)
-def _wigner_d(ell: int, mp: int, emm: int, beta: float) -> float:
-    """Return ``d^ell_{mp,m}(beta)`` in the TPHM/LAL convention."""
-
-    cosine = math.cos(0.5 * beta)
-    sine = math.sin(0.5 * beta)
+def _wigner_d_half_angles(ell: int, mp: int, emm: int, cosine: float, sine: float) -> float:
     prefactor = math.sqrt(
         _FACTORIAL[ell + emm]
         * _FACTORIAL[ell - emm]
@@ -60,6 +56,13 @@ def _wigner_d(ell: int, mp: int, emm: int, beta: float) -> float:
             term = -term
         total += term * cosine**cpower * sine**spower
     return total
+
+
+@njit(cache=True)
+def _wigner_d(ell: int, mp: int, emm: int, beta: float) -> float:
+    """Return ``d^ell_{mp,m}(beta)`` in the TPHM/LAL convention."""
+
+    return _wigner_d_half_angles(ell, mp, emm, math.cos(0.5 * beta), math.sin(0.5 * beta))
 
 
 def build_rotation(ell: int, alpha: float, beta: float, gamma: float) -> np.ndarray:
@@ -177,6 +180,42 @@ def project_folded_pair(
     return _project_folded_pair_kernel(ell, abs_m, *arrays)
 
 
+@njit(cache=True)
+def _project_folded_pair_cartesian_kernel(
+    ell, abs_m, alpha_factor, cos_half_beta, sin_half_beta, gamma_factor, projection, positive_mode,
+):
+    strain = np.empty(positive_mode.size, dtype=np.complex128)
+    quadrature = np.empty_like(strain)
+    parity = -1.0 if ell & 1 else 1.0
+    for i in range(strain.size):
+        a = alpha_factor[i]
+        c, s = cos_half_beta[i], sin_half_beta[i]
+        row_phase = np.conj(a)**ell
+        positive = 0.0j
+        negative = 0.0j
+        for emm in range(-ell, ell + 1):
+            projected_row = projection[emm + ell] * row_phase
+            positive += projected_row * _wigner_d_half_angles(ell, abs_m, emm, c, s)
+            negative += projected_row * _wigner_d_half_angles(ell, -abs_m, emm, c, s)
+            row_phase *= a
+        mode = positive_mode[i] * gamma_factor[i]**abs_m
+        p, n = positive * mode, parity * negative * np.conj(mode)
+        strain[i] = p + n
+        quadrature[i] = -1j * (p - n)
+    return strain, quadrature
+
+
+def project_folded_pair_cartesian(
+    ell: int, abs_m: int, rotation, projection: np.ndarray, positive_mode: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Apply the same Wigner operator using phasors and half-angle weights."""
+
+    return _project_folded_pair_cartesian_kernel(
+        ell, abs_m, rotation.alpha_factor, rotation.cos_half_beta, rotation.sin_half_beta,
+        rotation.gamma_factor, projection, positive_mode,
+    )
+
+
 def rotate_multipole_series(
     ell: int,
     alpha: np.ndarray,
@@ -203,6 +242,7 @@ __all__ = [
     "build_projection",
     "build_rotation",
     "project_folded_pair",
+    "project_folded_pair_cartesian",
     "reference_adjoint_rotation",
     "rotate_multipole_series",
     "spin_weighted_y_minus2",

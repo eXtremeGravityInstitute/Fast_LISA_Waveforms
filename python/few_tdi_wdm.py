@@ -15,17 +15,14 @@ frozen carrier catalog, plans one union SSB-output grid, and evaluates all
 mode phases from one shared trajectory.  Entries with exactly the same
 canonical ``(m,k,n)`` phase track are folded by summing their projected
 polarization coefficients before TDI; nearby tracks remain separate to avoid
-beating zeros and phase jumps.  Monotone early branches use the
-numerical SPA.  A compact heterodyned FFT replaces only those WDM pixels whose
-Meyer support straddles a resolvable frequency turnover.  A smooth partition
-of unity sends the physical endpoint of
-every selected mode through one summed, full-band plunge FFT.  By default,
-radial harmonics are first grouped by physical ``(ell,|m|)`` mode and the FEW
-hard endpoint is completed by a C1 bridge to Schwarzschild or signed-m Kerr
-QNM decay.  The
+beating zeros and phase jumps. Each early carrier uses an independent
+partition of narrow, heterodyned FFTs built from a Cartesian response
+envelope. A smooth partition of unity sends the endpoint of every carrier
+through one summed, full-band plunge FFT. By default, radial harmonics are
+first grouped by physical ``(ell,|m|)`` mode and the FEW hard endpoint is
+completed by a C1 bridge to Schwarzschild or signed-m Kerr QNM decay. The
 endpoint partition is anchored in SSB output time after accounting for every
-TDI delay.  The driver
-checks
+TDI delay. The driver checks
 
 * interpolation of the sparse FEW complex amplitudes;
 * sparse TDI-on-the-fly against direct full-cadence TDI;
@@ -35,9 +32,8 @@ checks
 The whole-track narrow-band FFT remains available as an independent check of
 the SPA and as the accurate default for the preserved one-mode validator,
 which intentionally has no separate physical endpoint packet.
-The optional ``block-fft`` reference instead replaces the early SPA with an
-ungrouped, bandwidth-limited partition of heterodyned FFTs, one plan per exact
-carrier, while retaining the common summed endpoint FFT.
+The legacy amplitude/phase SPA with compact FFTs at frequency turnovers
+remains available as the multimode ``auto`` option.
 """
 
 from __future__ import annotations
@@ -47,6 +43,7 @@ import csv
 import math
 import time
 from dataclasses import dataclass
+from functools import cached_property, partial
 from pathlib import Path
 from typing import Callable, Iterable, Sequence
 
@@ -74,6 +71,7 @@ from phenomt_tdi_wdm import (
     WDMChannel,
     WDMShape,
     build_constellation_splines,
+    coarsen_partition_sampling,
     combine_sparse_wdm,
     extract_ap,
     apply_short_fft_threshold,
@@ -84,7 +82,6 @@ from phenomt_tdi_wdm import (
     sky_vectors,
     spacecraft0_reference_time,
     wdm_pixels,
-    wdm_channel_from_dense,
     wdm_track,
 )
 from wdm_chirplet_lookup import (
@@ -488,11 +485,14 @@ class FEWModeCollection:
         valid = (global_times >= self.sparse_time[0]) & (global_times <= self.sparse_time[-1])
         return global_times, valid
 
-    def phase_matrix(self, local_times: np.ndarray) -> np.ndarray:
+    def orbital_phases(self, local_times: np.ndarray) -> np.ndarray:
         global_times, _ = self._global_times(local_times)
         clipped = np.clip(global_times, self.sparse_time[0], self.sparse_time[-1])
         state = self.trajectory.inspiral_generator.eval_integrator_spline(clipped)
-        return np.asarray(state[:, 3:6] @ self.mode_vectors.T, dtype=np.float64)
+        return state[:, 3:6]
+
+    def phase_matrix(self, local_times: np.ndarray) -> np.ndarray:
+        return np.asarray(self.orbital_phases(local_times) @ self.mode_vectors.T, dtype=np.float64)
 
     def frequency_matrix(self, local_times: np.ndarray) -> np.ndarray:
         global_times, valid = self._global_times(local_times)
@@ -570,12 +570,66 @@ class FEWModeCollection:
 
 
 @dataclass
+class FEWCartesianTDIGrid:
+    """Complex response after division by the unit reference-carrier phasor."""
+
+    time: np.ndarray
+    detector_time: np.ndarray
+    reference_phase: np.ndarray
+    bary_phase: np.ndarray
+    envelope: dict[str, np.ndarray]
+    reference_time_map: Callable[[np.ndarray], np.ndarray] | None = None
+
+    def reference_time_at(self, times: np.ndarray) -> np.ndarray:
+        return times if self.reference_time_map is None else self.reference_time_map(times)
+
+    def envelope_spline(self, channel: str) -> Callable[[np.ndarray], np.ndarray]:
+        envelope = self.envelope[channel]
+        real = make_ap_spline(self.time, envelope.real)
+        imag = make_ap_spline(self.time, envelope.imag)
+        return lambda times: real(times) + 1j * imag(times)
+
+    @cached_property
+    def _ap(self) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+        # Retain the AP diagnostic output without unwrapping in the FFT path.
+        amplitude, offset = {}, {}
+        zero_phase = np.zeros_like(self.time)
+        for channel, envelope in self.envelope.items():
+            amplitude[channel], offset[channel] = extract_ap(
+                envelope.real, -envelope.imag, zero_phase
+            )
+        return amplitude, offset
+
+    @property
+    def amplitude(self) -> dict[str, np.ndarray]:
+        return self._ap[0]
+
+    @property
+    def phase_offset(self) -> dict[str, np.ndarray]:
+        return self._ap[1]
+
+    def channel_phase(self, channel: str) -> np.ndarray:
+        return self.reference_phase + self.phase_offset[channel]
+
+    @property
+    def ssb_output_time(self) -> np.ndarray:
+        return self.time
+
+    @property
+    def center_source_time(self) -> np.ndarray:
+        return self.detector_time
+
+
+FEWResponseGrid = TDIGrid | FEWCartesianTDIGrid
+
+
+@dataclass
 class FEWValidationResult:
     source: FEWSourceParams
     mode: Mode
     shape: WDMShape
     carrier: FEWModeCarrier
-    tdi: TDIGrid
+    tdi: FEWResponseGrid
     fast_wdm: WDMChannel
     direct_wdm: np.ndarray
     direct_time: np.ndarray
@@ -592,7 +646,7 @@ class FEWMultiModeValidationResult:
     modes: tuple[Mode, ...]
     shape: WDMShape
     collection: FEWModeCollection
-    tdi: tuple[TDIGrid, ...]
+    tdi: tuple[FEWResponseGrid, ...]
     fast_wdm: WDMChannel
     direct_wdm: np.ndarray
     direct_time: np.ndarray
@@ -701,6 +755,7 @@ def build_few_mode_collection(
     qnm_transition_m: float = 10.0,
     qnm_efolds: float = 8.0,
     qnm_fade_efolds: float = 2.0,
+    plunge_time_in_observation: float | None = None,
     runtime_diagnostics: dict[str, float] | None = None,
 ) -> FEWModeCollection:
     """Build selected FEW carriers with one trajectory and amplitude call.
@@ -708,6 +763,8 @@ def build_few_mode_collection(
     The default endpoint groups radial harmonics by ``(ell,m)`` and continues
     each physical mode into the fundamental Schwarzschild or signed-m Kerr
     QNM.  ``hard`` keeps FEW's zero-padded endpoint as a diagnostic reference.
+    An optional plunge time selects the observation origin without translating
+    an already-computed detector response.
     """
 
     if source.xI0 != 1.0:
@@ -737,8 +794,14 @@ def build_few_mode_collection(
         upsample=False,
     )
     sparse_time, p, e, x = (np.asarray(item) for item in values[:4])
-    segment_stop = float(sparse_time[-1] + endpoint_padding)
-    segment_start = segment_stop - shape.Tobs
+    if plunge_time_in_observation is None:
+        segment_stop = float(sparse_time[-1] + endpoint_padding)
+        segment_start = segment_stop - shape.Tobs
+    else:
+        if not (0.0 < plunge_time_in_observation < shape.Tobs):
+            raise ValueError("plunge time must lie inside the observation")
+        segment_start = float(sparse_time[-1] - plunge_time_in_observation)
+        segment_stop = segment_start + shape.Tobs
     if segment_start <= sparse_time[0]:
         raise ValueError(
             "FEW trajectory is too short for the requested observation and endpoint padding"
@@ -1835,7 +1898,31 @@ def build_shared_tdi_time_grid(
     return output
 
 
-def extract_mode_set_tdi_ap(
+def _response_grid(
+    times: np.ndarray,
+    reference_time: np.ndarray,
+    reference_phase: np.ndarray,
+    bary_phase: np.ndarray,
+    raw: dict[str, tuple[np.ndarray, np.ndarray]],
+    reference_time_map: Callable[[np.ndarray], np.ndarray],
+    cartesian: bool,
+) -> FEWResponseGrid:
+    if cartesian:
+        remove_carrier = np.exp(-1j * reference_phase)
+        envelope = {
+            channel: (value - 1j * quadrature) * remove_carrier
+            for channel, (value, quadrature) in raw.items()
+        }
+        return FEWCartesianTDIGrid(
+            times, reference_time, reference_phase, bary_phase, envelope, reference_time_map
+        )
+    amplitude, offset = {}, {}
+    for channel, (value, quadrature) in raw.items():
+        amplitude[channel], offset[channel] = extract_ap(value, quadrature, reference_phase)
+    return TDIGrid(times, reference_time, reference_phase, bary_phase, amplitude, offset)
+
+
+def extract_mode_set_tdi_grid(
     collection: FEWModeCollection,
     times: np.ndarray,
     channels: Iterable[str],
@@ -1844,7 +1931,8 @@ def extract_mode_set_tdi_ap(
     v_splines: list[CubicSpline],
     *,
     tdi_generation: int = 1,
-) -> tuple[TDIGrid, ...]:
+    cartesian: bool = True,
+) -> tuple[FEWResponseGrid, ...]:
     requested = tuple(channels)
     raw = mode_set_tdi_response(
         collection,
@@ -1856,34 +1944,23 @@ def extract_mode_set_tdi_ap(
         per_mode=True,
         tdi_generation=tdi_generation,
     )
-    reference_time = spacecraft0_reference_time(times, collection.source, p_splines)
+    reference_time_map = partial(
+        spacecraft0_reference_time, source=collection.source, p_splines=p_splines
+    )
+    reference_time = reference_time_map(times)
     reference_phases = collection.phase_matrix(reference_time)
     bary_phases = collection.phase_matrix(times)
-    output: list[TDIGrid] = []
-    for index in range(collection.size):
-        amplitude: dict[str, np.ndarray] = {}
-        offset: dict[str, np.ndarray] = {}
-        for channel in requested:
-            value, quadrature = raw[channel]
-            signed_amplitude, phase_offset = extract_ap(
-                value[index], quadrature[index], reference_phases[:, index]
-            )
-            amplitude[channel] = signed_amplitude
-            offset[channel] = phase_offset
-        output.append(
-            TDIGrid(
-                times,
-                reference_time,
-                reference_phases[:, index],
-                bary_phases[:, index],
-                amplitude,
-                offset,
-            )
+    return tuple(
+        _response_grid(
+            times, reference_time, reference_phases[:, index], bary_phases[:, index],
+            {channel: (value[index], quad[index]) for channel, (value, quad) in raw.items()},
+            reference_time_map, cartesian,
         )
-    return tuple(output)
+        for index in range(collection.size)
+    )
 
 
-def extract_mode_pair_tdi_ap(
+def extract_mode_pair_tdi_grid(
     carrier: FEWModeCarrier,
     times: np.ndarray,
     channels: Iterable[str],
@@ -1892,23 +1969,25 @@ def extract_mode_pair_tdi_ap(
     v_splines: list[CubicSpline],
     *,
     tdi_generation: int = 1,
-) -> TDIGrid:
+    cartesian: bool = True,
+) -> FEWResponseGrid:
     raw = mode_pair_tdi_response(
         carrier, times, channels, l_splines, p_splines, v_splines,
         tdi_generation=tdi_generation,
     )
-    reference_time = spacecraft0_reference_time(times, carrier.source, p_splines)
+    reference_time_map = partial(
+        spacecraft0_reference_time, source=carrier.source, p_splines=p_splines
+    )
+    reference_time = reference_time_map(times)
     reference_phase = carrier.phase(reference_time)
     bary_phase = carrier.phase(times)
-    amplitude: dict[str, np.ndarray] = {}
-    offset: dict[str, np.ndarray] = {}
-    for channel, (value, quadrature) in raw.items():
-        signed_amplitude, phase_offset = extract_ap(
-            value, quadrature, reference_phase
-        )
-        amplitude[channel] = signed_amplitude
-        offset[channel] = phase_offset
-    return TDIGrid(times, reference_time, reference_phase, bary_phase, amplitude, offset)
+    return _response_grid(
+        times, reference_time, reference_phase, bary_phase, raw, reference_time_map, cartesian
+    )
+
+
+extract_mode_set_tdi_ap = partial(extract_mode_set_tdi_grid, cartesian=False)
+extract_mode_pair_tdi_ap = partial(extract_mode_pair_tdi_grid, cartesian=False)
 
 
 def edge_window(times: np.ndarray, duration: float, width: float) -> np.ndarray:
@@ -1925,11 +2004,14 @@ def edge_window(times: np.ndarray, duration: float, width: float) -> np.ndarray:
 
 def reconstruct_sparse_tdi(
     carrier: FEWModeCarrier,
-    tdi: TDIGrid,
+    tdi: FEWResponseGrid,
     channel: str,
     times: np.ndarray,
     p_splines: list[CubicSpline],
 ) -> np.ndarray:
+    if isinstance(tdi, FEWCartesianTDIGrid):
+        phase = carrier.phase(tdi.reference_time_at(times))
+        return (tdi.envelope_spline(channel)(times) * np.exp(1j * phase)).real
     amp_spline = make_ap_spline(tdi.time, tdi.amplitude[channel])
     offset_spline = make_ap_spline(tdi.time, tdi.phase_offset[channel])
     reference_time = spacecraft0_reference_time(times, carrier.source, p_splines)
@@ -2011,15 +2093,40 @@ def next_power_of_two(value: int) -> int:
 
 
 def tdi_track_frequency(
-    carrier: FEWModeCarrier, tdi: TDIGrid, channel: str
+    carrier: FEWModeCarrier, tdi: FEWResponseGrid, channel: str
 ) -> tuple[np.ndarray, np.ndarray]:
     """Stable post-TDI frequency and derivative on the sparse response grid."""
 
     times = tdi.time
-    offset_derivative = nonuniform_derivative_array(
-        times, tdi.phase_offset[channel]
-    )
-    reference_time_rate = nonuniform_derivative_array(times, tdi.detector_time)
+    if isinstance(tdi, FEWCartesianTDIGrid):
+        envelope = tdi.envelope[channel]
+        magnitude = np.abs(envelope)
+        peak = float(np.max(magnitude))
+        if peak == 0.0 or times.size < 2:
+            offset_derivative = np.zeros_like(times)
+        else:
+            real = envelope.real / peak
+            imag = envelope.imag / peak
+            dre = nonuniform_derivative_array(times, real)
+            dim = nonuniform_derivative_array(times, imag)
+            # At a response zero the instantaneous phase is undefined. Bound
+            # this planning correction by what the adjacent knots can resolve.
+            power = real**2 + imag**2
+            offset_derivative = np.divide(
+                real * dim - imag * dre, power,
+                out=np.zeros_like(times), where=power > 1.0e-12,
+            )
+            step = np.diff(times)
+            local_step = np.maximum(np.r_[step[0], step], np.r_[step, step[-1]])
+            limit = PI / local_step
+            offset_derivative = np.clip(offset_derivative, -limit, limit)
+        # Differentiate the delay, not the much larger absolute timestamp.
+        reference_time_rate = 1.0 + nonuniform_derivative_array(
+            times, tdi.detector_time - times
+        )
+    else:
+        offset_derivative = nonuniform_derivative_array(times, tdi.phase_offset[channel])
+        reference_time_rate = nonuniform_derivative_array(times, tdi.detector_time)
     frequency = carrier.frequency(tdi.detector_time) * reference_time_rate
     frequency += offset_derivative / (2.0 * PI)
     return frequency, nonuniform_derivative_array(times, frequency)
@@ -2276,7 +2383,7 @@ def local_turnover_fft_wdm(
     )
     window = phihf[np.abs(base_n - half)]
     window[0] = 0.0
-    scale = math.sqrt(8.0 * PI / 15.0) / (
+    scale = math.sqrt(PI) / (
         float(block_pixels) * shape.DT
     )
     transformed = np.fft.ifft(data * window[None, :], axis=1) * block_pixels
@@ -2711,9 +2818,67 @@ def chirplet_lookup_wdm(
     return channel_out, 0, []
 
 
+class _BlockOrbitalPhaseCache:
+    """Reuse exact FEW orbital phases on nested dyadic FFT lattices."""
+
+    TILE_COLUMNS = 32
+    MAX_BYTES = 32 * 1024**2
+
+    def __init__(
+        self,
+        collection: FEWModeCollection,
+        shape: WDMShape,
+        reference_time_at: Callable[[np.ndarray], np.ndarray],
+    ):
+        self.collection = collection
+        self.shape = shape
+        self.reference_time_at = reference_time_at
+        self.tiles: dict[int, tuple[int, np.ndarray]] = {}
+        self.bytes = 0
+        self.requests = 0
+        self.evaluations = 0
+
+    def phase(self, carrier: FEWModeCarrier, first: int, count: int, bins: int) -> np.ndarray:
+        stop = first + count
+        tile_samples = self.TILE_COLUMNS * bins
+        dt = self.shape.DT / bins
+        phase = np.empty(count)
+        _, m, k, n = carrier.mode
+        self.requests += count
+        for tile in range(first // tile_samples, (stop - 1) // tile_samples + 1):
+            tile_start = tile * tile_samples
+            lo, hi = max(first, tile_start), min(stop, tile_start + tile_samples)
+            cached = self.tiles.get(tile)
+            if cached is not None and cached[0] >= bins:
+                cached_bins, phases = cached
+                stride = cached_bins // bins
+                orbital = phases[(lo - tile_start)*stride:(hi - tile_start)*stride:stride]
+            else:
+                tile_stop = min(tile_start + tile_samples, self.shape.nt*bins + 1)
+                previous_bytes = cached[1].nbytes if cached is not None else 0
+                tile_bytes = (tile_stop - tile_start) * 3 * np.dtype(np.float64).itemsize
+                if self.bytes - previous_bytes + tile_bytes <= self.MAX_BYTES:
+                    times = dt * np.arange(tile_start, tile_stop)
+                    phases = np.ascontiguousarray(
+                        self.collection.orbital_phases(self.reference_time_at(times))
+                    )
+                    self.tiles[tile] = bins, phases
+                    self.bytes += phases.nbytes - previous_bytes
+                    self.evaluations += times.size
+                    orbital = phases[lo - tile_start:hi - tile_start]
+                else:
+                    times = dt * np.arange(lo, hi)
+                    orbital = self.collection.orbital_phases(self.reference_time_at(times))
+                    self.evaluations += times.size
+            phase[lo-first:hi-first] = carrier.phase_sign * (
+                m*orbital[:, 0] + k*orbital[:, 1] + n*orbital[:, 2]
+            )
+        return phase
+
+
 def partitioned_band_fft_wdm(
     carrier: FEWModeCarrier,
-    tdi: TDIGrid,
+    tdi: FEWResponseGrid,
     channel: str,
     shape: WDMShape,
     taper_width: float,
@@ -2729,6 +2894,7 @@ def partitioned_band_fft_wdm(
     timing_diagnostics: dict[str, float] | None = None,
     quadrature_output: list[WDMChannel] | None = None,
     frequency_moment_output: dict[int, list[WDMChannel]] | None = None,
+    orbital_phase_cache: _BlockOrbitalPhaseCache | None = None,
 ) -> tuple[WDMChannel, int, list[FEWEarlyBlockFFTDiagnostic]]:
     """Numerical early WDM transform from ungrouped heterodyned FFT blocks.
 
@@ -2771,15 +2937,18 @@ def partitioned_band_fft_wdm(
         if frequency.shape != times.shape:
             raise ValueError("precomputed TDI frequency has the wrong shape")
     sparse_weight = np.asarray(time_weight(times), dtype=np.float64)
+    cartesian = isinstance(tdi, FEWCartesianTDIGrid)
+    knots = tdi.envelope[channel] if cartesian else tdi.amplitude[channel]
+    weighted_amplitude = np.abs(knots) * sparse_weight
     amplitude_scale = max(
-        float(np.max(np.abs(tdi.amplitude[channel] * sparse_weight))),
+        float(np.max(weighted_amplitude)),
         np.finfo(float).tiny,
     )
     active = (
         np.isfinite(frequency)
         & (frequency > 0.0)
         & (sparse_weight > 1.0e-10)
-        & (np.abs(tdi.amplitude[channel] * sparse_weight) > 1.0e-13 * amplitude_scale)
+        & (weighted_amplitude > 1.0e-13 * amplitude_scale)
     )
     if np.count_nonzero(active) < 4:
         raise RuntimeError("selected FEW carrier has insufficient early FFT support")
@@ -2871,9 +3040,12 @@ def partitioned_band_fft_wdm(
         )
     plan_seconds = time.perf_counter() - plan_start
 
-    amp_spline = make_ap_spline(times, tdi.amplitude[channel])
-    offset_spline = make_ap_spline(times, tdi.phase_offset[channel])
-    reference_time_spline = make_ap_spline(times, tdi.detector_time)
+    if cartesian:
+        envelope_spline = tdi.envelope_spline(channel)
+    else:
+        amp_spline = make_ap_spline(times, tdi.amplitude[channel])
+        offset_spline = make_ap_spline(times, tdi.phase_offset[channel])
+        reference_time_spline = make_ap_spline(times, tdi.detector_time)
     blocks: list[_FEWEarlyBlockSpectrum] = []
     diagnostics: list[FEWEarlyBlockFFTDiagnostic] = []
     total_samples = 0
@@ -2929,6 +3101,9 @@ def partitioned_band_fft_wdm(
         local_bins = min(local_bins, shape.nf)
         if index == len(tiles) - 1 and local_bins < shape.nf:
             local_bins *= 2
+        local_bins = coarsen_partition_sampling(
+            local_bins, fmin, fmax, heterodyne_layer, frequency_pad - shape.FB, shape,
+        )
 
         maximum_packet_size = 1
         for layer in np.flatnonzero(nsize_eval > 0):
@@ -2951,16 +3126,15 @@ def partitioned_band_fft_wdm(
         sample_dt = shape.DT / float(local_bins)
         sample_count = packet_time_pixels * local_bins
         block_start = float(support_lo) * shape.DT
-        sample_times = block_start + sample_dt * np.arange(sample_count)
-        live = (
-            (sample_times >= nonzero_start)
-            & (sample_times <= nonzero_stop)
-            & (sample_times >= times[0])
-            & (sample_times <= times[-1])
-            & (sample_times <= shape.Tobs)
-        )
+        first_sample = support_lo * local_bins
+        sample_times = sample_dt * (first_sample + np.arange(sample_count))
+        live_first = int(np.searchsorted(sample_times, max(nonzero_start, times[0])))
+        live_stop = int(np.searchsorted(
+            sample_times, min(nonzero_stop, times[-1], shape.Tobs), side="right",
+        ))
+        live = slice(live_first, live_stop)
         residual = np.zeros(sample_count, dtype=np.complex128)
-        if np.any(live):
+        if live_first < live_stop:
             live_times = sample_times[live]
             weight = np.ones(live_times.size, dtype=np.float64)
             if index > 0:
@@ -2973,13 +3147,22 @@ def partitioned_band_fft_wdm(
                 )
             weight *= np.asarray(time_weight(live_times), dtype=np.float64)
             weight *= edge_window(live_times, shape.Tobs, taper_width)
-            reference_time = np.asarray(
-                reference_time_spline(live_times), dtype=np.float64
-            )
-            phase = carrier.phase(reference_time) + offset_spline(live_times)
-            amplitude = amp_spline(live_times) * weight
+            if cartesian:
+                phase = (
+                    carrier.phase(tdi.reference_time_at(live_times))
+                    if orbital_phase_cache is None
+                    else orbital_phase_cache.phase(
+                        carrier, first_sample + live_first, live_times.size, local_bins,
+                    )
+                )
+                weighted_envelope = envelope_spline(live_times) * weight
+            else:
+                phase = (
+                    carrier.phase(reference_time_spline(live_times)) + offset_spline(live_times)
+                )
+                weighted_envelope = amp_spline(live_times) * weight
             heterodyne_frequency = float(heterodyne_layer) * shape.DF
-            residual[live] = amplitude * np.exp(
+            residual[live] = weighted_envelope * np.exp(
                 1j
                 * (
                     phase
@@ -3059,7 +3242,7 @@ def partitioned_band_fft_wdm(
             np.arange(0, half + 1, dtype=np.float64) * dom, shape
         )[np.abs(base_n - half)]
         window[0] = 0.0
-        scale = math.sqrt(8.0 * PI / 15.0) / (
+        scale = math.sqrt(PI) / (
             float(packet_size) * shape.DT
         )
         for layer in layers_in_group:
@@ -3533,7 +3716,7 @@ def sparse_wdm_from_global_rfft(
             np.arange(0, half + 1, dtype=np.float64) * dom, shape
         )[np.abs(base_n - half)]
         window[0] = 0.0
-        scale = math.sqrt(8.0 * PI / 15.0) / (
+        scale = math.sqrt(PI) / (
             float(packet_size) * shape.DT
         )
 
@@ -3648,30 +3831,37 @@ def plunge_partition(
 
 def reconstruct_mode_set_sparse_tdi(
     collection: FEWModeCollection,
-    tdi_modes: Sequence[TDIGrid],
+    tdi_modes: Sequence[FEWResponseGrid],
     channel: str,
     times: np.ndarray,
     p_splines: list[CubicSpline],
     chunk_size: int = 100000,
 ) -> np.ndarray:
-    """Reconstruct the summed sparse-AP response without dense FEW calls."""
+    """Reconstruct the summed sparse response without dense FEW calls."""
 
     times = np.asarray(times, dtype=np.float64)
     output = np.empty(times.size)
-    amp_splines = [make_ap_spline(tdi.time, tdi.amplitude[channel]) for tdi in tdi_modes]
-    offset_splines = [make_ap_spline(tdi.time, tdi.phase_offset[channel]) for tdi in tdi_modes]
+    interpolators = []
+    for tdi in tdi_modes:
+        if isinstance(tdi, FEWCartesianTDIGrid):
+            interpolators.append((tdi.envelope_spline(channel), None))
+        else:
+            interpolators.append((
+                make_ap_spline(tdi.time, tdi.amplitude[channel]),
+                make_ap_spline(tdi.time, tdi.phase_offset[channel]),
+            ))
     for first in range(0, times.size, chunk_size):
         last = min(first + chunk_size, times.size)
         local = times[first:last]
         reference = spacecraft0_reference_time(local, collection.source, p_splines)
         phases = collection.phase_matrix(reference)
         value = np.zeros(local.size)
-        for index, (amp_spline, offset_spline) in enumerate(
-            zip(amp_splines, offset_splines)
-        ):
-            value += amp_spline(local) * np.cos(
-                phases[:, index] + offset_spline(local)
-            )
+        for index, (response, offset) in enumerate(interpolators):
+            phase = phases[:, index]
+            if offset is None:
+                value += (response(local) * np.exp(1j * phase)).real
+            else:
+                value += response(local) * np.cos(phase + offset(local))
         output[first:last] = value
     return output
 
@@ -3716,6 +3906,36 @@ def _one_block_plan(
         nmid[1 : last_layer + 1] = center
         nsize[1 : last_layer + 1] = block
     return nmid, nsize
+
+
+def _project_plunge_packets(
+    strain: np.ndarray,
+    setup: np.ndarray,
+    nmid: np.ndarray,
+    nsize: np.ndarray,
+    frequency_stop: float,
+    shape: WDMShape,
+) -> WDMChannel:
+    """Project one common endpoint packet into its compact time strip."""
+
+    empty = np.empty(0, dtype=np.float64)
+    layers = np.flatnonzero(nsize > 0)
+    if not layers.size:
+        no_pixels = np.empty(0, dtype=np.int64)
+        return WDMChannel(empty, empty, empty, nmid, nsize, no_pixels, no_pixels.copy(), empty)
+
+    width = int(nsize[layers[0]])
+    start = int(nmid[layers[0]]) - width // 2
+    first, stop = max(0, start), min(shape.nt, start + width)
+    strip = np.zeros((stop - first, shape.nf + 1), dtype=np.float64)
+    apply_short_fft_threshold(
+        strip, nmid, nsize, strain, setup, -shape.FB, frequency_stop, shape,
+        dense_time_origin=first,
+    )
+    listn = np.tile(np.arange(first, stop, dtype=np.int64), layers.size)
+    listm = np.repeat(layers, stop - first)
+    values = np.ascontiguousarray(strip[:, layers].T).ravel()
+    return WDMChannel(empty, empty, empty, nmid, nsize, listn, listm, values)
 
 
 def common_plunge_wdm(
@@ -3803,27 +4023,8 @@ def common_plunge_wdm(
     nmid, nsize = _one_block_plan(
         partition_start, live_stop, shape, maximum_frequency=frequency_stop
     )
-    dense = np.zeros((shape.nt, shape.nf + 1), dtype=np.float64)
     setup = np.array([sample_dt, float(sample_count), tes], dtype=np.float64)
-    apply_short_fft_threshold(
-        dense,
-        nmid,
-        nsize,
-        strain,
-        setup,
-        -shape.FB,
-        frequency_stop,
-        shape,
-    )
-    result = wdm_channel_from_dense(
-        np.empty(0),
-        np.empty(0),
-        np.empty(0),
-        nmid,
-        nsize,
-        dense,
-        shape,
-    )
+    result = _project_plunge_packets(strain, setup, nmid, nsize, frequency_stop, shape)
     diagnostics = {
         "sample_dt_seconds": sample_dt,
         "sample_count": float(sample_count),
@@ -3853,13 +4054,15 @@ def validate_modes(
     endpoint_spectral_power_tolerance: float = 1.0e-10,
     tdi_maximum_step: float = 1.0e4,
     dense_chunk: int = 100000,
-    fast_method: str = "auto",
+    fast_method: str = "block-fft",
     early_fft_bandwidth_hz: float = 1.0e-3,
     early_fft_roll_seconds: float = EARLY_BLOCK_FFT_ROLL_SECONDS,
     early_fft_tile_strategy: str = "dyadic",
     direct_validation: bool = True,
     global_fft_reference: bool = False,
     tdi_generation: int = 1,
+    plunge_time_in_observation: float | None = None,
+    reuse_block_phases: bool = True,
 ) -> FEWMultiModeValidationResult:
     """Generate selected FEW modes, optionally including the dense reference."""
 
@@ -3907,6 +4110,7 @@ def validate_modes(
         qnm_transition_m=qnm_transition_m,
         qnm_efolds=qnm_efolds,
         qnm_fade_efolds=qnm_fade_efolds,
+        plunge_time_in_observation=plunge_time_in_observation,
         runtime_diagnostics=few_runtime_diagnostics,
     )
     collection_seconds = time.perf_counter() - start
@@ -3985,7 +4189,7 @@ def validate_modes(
     timings["shared_tdi_grid_plan"] = time.perf_counter() - start
 
     start = time.perf_counter()
-    tdi_modes = extract_mode_set_tdi_ap(
+    tdi_modes = extract_mode_set_tdi_grid(
         collection,
         tdi_times,
         (channel,),
@@ -3993,6 +4197,7 @@ def validate_modes(
         p_splines,
         v_splines,
         tdi_generation=tdi_generation,
+        cartesian=fast_method == "block-fft",
     )
     timings["sparse_tdi_all_modes"] = time.perf_counter() - start
 
@@ -4047,6 +4252,11 @@ def validate_modes(
         "block_setup": 0.0,
         "block_total": 0.0,
     }
+    phase_cache = (
+        _BlockOrbitalPhaseCache(collection, shape, tdi_modes[0].reference_time_at)
+        if reuse_block_phases and fast_method == "block-fft" and collection.size > 1
+        else None
+    )
     start = time.perf_counter()
     for carrier_index, (carrier, tdi) in enumerate(
         zip(collection.carriers, tdi_modes)
@@ -4076,6 +4286,7 @@ def validate_modes(
                 carrier_index=carrier_index,
                 track_frequency=track_frequency,
                 timing_diagnostics=mode_timing,
+                orbital_phase_cache=phase_cache,
             )
             early_stage_seconds["block_plan"] += mode_timing.get("plan", 0.0)
             early_stage_seconds["block_fft_build"] += mode_timing.get(
@@ -4291,6 +4502,12 @@ def validate_modes(
         "direct_validation": float(direct_validation),
         "global_fft_reference": float(global_fft_reference),
     }
+    if phase_cache is not None:
+        fast_metrics.update(
+            block_phase_requested_samples=float(phase_cache.requests),
+            block_phase_evaluated_samples=float(phase_cache.evaluations),
+            block_phase_cache_bytes=float(phase_cache.bytes),
+        )
     timings["fast_generation_total"] = time.perf_counter() - fast_generation_start
 
     global_fft_wdm: WDMChannel | None = None
@@ -4453,7 +4670,6 @@ def validate_modes(
         1.0 / shape.dt,
         window_choice="meyer",
     )
-    direct_wdm *= math.sqrt(8.0 / 15.0)
     timings["full_wdm"] = time.perf_counter() - start
 
     start = time.perf_counter()
@@ -4474,8 +4690,6 @@ def validate_modes(
         1.0 / shape.dt,
         window_choice="meyer",
     )
-    direct_early_wdm *= math.sqrt(8.0 / 15.0)
-    direct_final_wdm *= math.sqrt(8.0 / 15.0)
     timings["partition_reference_wdm"] = time.perf_counter() - start
 
     active_reference = direct_wdm[listn, listm]
@@ -4590,9 +4804,10 @@ def validate_mode(
     )
     timings["tdi_grid_plan"] = time.perf_counter() - start
     start = time.perf_counter()
-    tdi = extract_mode_pair_tdi_ap(
+    tdi = extract_mode_pair_tdi_grid(
         carrier, tdi_times, (channel,), l_splines, p_splines, v_splines,
         tdi_generation=tdi_generation,
+        cartesian=fast_method == "block-fft",
     )
     timings["sparse_tdi_response"] = time.perf_counter() - start
     timings["sparse_tdi"] = (
@@ -4692,10 +4907,7 @@ def validate_mode(
         1.0 / shape.dt,
         window_choice="meyer",
     )
-    # WDG.py retains the original frequency-domain Meyer normalization.  The
-    # production sparse transform follows the later wd_viafreq/wd_transform
-    # correction, whose coefficients are smaller by sqrt(8/15).
-    direct_wdm *= math.sqrt(8.0 / 15.0)
+    # Both the direct and sparse transforms use the physical Parseval scale.
     timings["full_wdm"] = time.perf_counter() - start
 
     partition_metrics: dict[str, float] = {}
@@ -4722,7 +4934,6 @@ def validate_mode(
                 1.0 / shape.dt,
                 window_choice="meyer",
             )
-            reference_part *= math.sqrt(8.0 / 15.0)
             reference_values = reference_part[listn, listm]
             partition_metrics["turnover_wdm_match"] = normalized_match(
                 reference_values, values
@@ -5274,12 +5485,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--fast-method",
         choices=("auto", "spa", "turnover-packets", "band-fft", "block-fft"),
-        default="auto",
         help=(
-            "the multimode path uses SPA branches plus compact turnover FFT "
-            "packets; block-fft instead uses an ungrouped bandwidth-limited "
-            "FFT partition for every early carrier, followed by the same "
-            "common endpoint FFT"
+            "selected/all modes default to Cartesian block-fft plus a common "
+            "endpoint FFT; the single-carrier validator defaults to auto. "
+            "For selected/all modes, auto selects the legacy SPA plus "
+            "compact turnover FFTs."
         ),
     )
     parser.add_argument(
@@ -5329,6 +5539,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> None:
     args = build_parser().parse_args()
+    if args.fast_method is None:
+        args.fast_method = "auto" if args.modes == "single" else "block-fft"
     if args.warmup_runs < 0:
         raise SystemExit("--warmup-runs must be non-negative")
     if args.fast_only and args.modes == "single":

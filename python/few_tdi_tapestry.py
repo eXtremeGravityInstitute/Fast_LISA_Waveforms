@@ -32,12 +32,14 @@ from few_tdi_wdm import (
     CHIRPLET_LOOKUP_RATE_STEP,
     CHANNEL_TRIPLES,
     EARLY_BLOCK_FFT_ROLL_SECONDS,
+    FEWCartesianTDIGrid,
     FEWEarlyBlockFFTDiagnostic,
     FEWModeCarrier,
     FEWModeCollection,
     FEWSourceParams,
     TDI_ENDPOINT_DELAY_MARGIN_SECONDS,
     _channel_terms,
+    _BlockOrbitalPhaseCache,
     _geometry_at_times,
     build_few_mode_collection,
     build_shared_tdi_time_grid,
@@ -109,12 +111,19 @@ def _synthetic_polarization_grid(
     carrier: FEWModeCarrier,
     times: np.ndarray,
     polarization: str,
-) -> TDIGrid:
-    """Represent one intrinsic polarization in the existing block-FFT AP API."""
+    *,
+    cartesian: bool = True,
+) -> FEWCartesianTDIGrid | TDIGrid:
+    """Represent an intrinsic polarization before applying the pixel response."""
 
     phase = carrier.phase(times)
     plus, cross = carrier.polarization_coefficients(times)
     coefficient = plus if polarization == "plus" else cross
+    if cartesian:
+        # Here the transform is intrinsic, so the reference clock is identity.
+        return FEWCartesianTDIGrid(
+            times, times, phase, phase, {POLARIZATION_KEY: coefficient}
+        )
     cosine = np.cos(phase)
     sine = np.sin(phase)
     value = coefficient.real * cosine - coefficient.imag * sine
@@ -146,7 +155,7 @@ def _polarization_support_plan(
         for polarization in ("plus", "cross"):
             grid = _synthetic_polarization_grid(carrier, times, polarization)
             frequency, _ = tdi_track_frequency(carrier, grid, POLARIZATION_KEY)
-            weighted_amplitude = grid.amplitude[POLARIZATION_KEY] * sparse_weight
+            weighted_amplitude = np.abs(grid.envelope[POLARIZATION_KEY]) * sparse_weight
             amplitude_scale = max(
                 float(np.max(np.abs(weighted_amplitude))), np.finfo(float).tiny
             )
@@ -755,6 +764,7 @@ def generate_few_tapestry(
     lookup_amplitude_order: int = 2,
     response_frequency_order: int = DEFAULT_RESPONSE_FREQUENCY_ORDER,
     tdi_generation: int = 1,
+    reuse_block_phases: bool = True,
 ) -> FEWTapestryResult:
     requested = tuple(dict.fromkeys(channel.upper() for channel in channels))
     if not requested or any(channel not in CHANNEL_TRIPLES for channel in requested):
@@ -888,6 +898,12 @@ def generate_few_tapestry(
         lookup_table_rate_limit = 0.0
         lookup_rate_min = math.inf
         lookup_rate_max = -math.inf
+        # Tapestry transforms intrinsic polarizations before applying TDI.
+        phase_cache = (
+            _BlockOrbitalPhaseCache(collection, shape, lambda times: times)
+            if polarization_method == "block-fft" and reuse_block_phases
+            else None
+        )
         stage = time.perf_counter()
         for carrier_index, carrier in enumerate(collection.carriers):
             for polarization, parts, quadrature_parts in (
@@ -895,7 +911,8 @@ def generate_few_tapestry(
                 ("cross", cross_parts, cross_quadrature_parts),
             ):
                 grid = _synthetic_polarization_grid(
-                    carrier, planning_times, polarization
+                    carrier, planning_times, polarization,
+                    cartesian=polarization_method == "block-fft",
                 )
                 track_frequency, _ = tdi_track_frequency(
                     carrier, grid, POLARIZATION_KEY
@@ -925,6 +942,7 @@ def generate_few_tapestry(
                             timing_diagnostics=block_timing,
                             quadrature_output=quadrature,
                             frequency_moment_output=frequency_moments,
+                            orbital_phase_cache=phase_cache,
                         )
                     else:
                         packet, samples, block_diagnostics = chirplet_lookup_wdm(

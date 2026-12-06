@@ -8,7 +8,7 @@
 This is the full-mode counterpart of :mod:`phenomt_tdi_wdm`.  It uses the
 local LAL-free :mod:`phenomthm` port, folds each aligned-spin ``+m/-m`` pair
 into one real carrier, and applies the unequal-arm X/Y/Z response on a shared
-adaptive grid.  The default WDM path uses complementary, heterodyned complex
+pre-planned grid.  The default WDM path uses complementary, heterodyned complex
 FFT blocks for the inspiral and one direct summed-carrier FFT for the common
 merger/ringdown endpoint.  The older numerical-SPA plus endpoint-FFT path is
 retained as an explicit comparison option.
@@ -19,13 +19,17 @@ returns arrays; file output is confined to the command-line driver.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import argparse
+from functools import lru_cache
 import math
 import time
-from typing import Iterable, Sequence
+import warnings
+from typing import Callable, Iterable, Sequence
 
 import numpy as np
+from scipy.interpolate import CubicHermiteSpline, CubicSpline
+from scipy.optimize import brentq
 
 try:
     from numba import njit
@@ -34,14 +38,18 @@ except ImportError:
         return lambda function: function
 
 from phenomthm import DEFAULT_POSITIVE_MODES, IMRPhenomTHM
-from phenomt22 import IMRPhenomT22
+from phenomt22 import IMRPhenomT22, TSUN
 from tdi2_response import complex_tdi2
 from phenomt_tdi_wdm import (
     AP_DTM_MAX,
+    AP_MAX_PHASE_STEP,
+    AP_STEP_GROWTH_LIMIT,
     CONSTELLATION_LIGHT_TIME_SECONDS,
     DEFAULT_WDM_BLEND_ENDPOINT,
     DEFAULT_WDM_BLEND_HALF_WIDTH_LAYERS,
     DTMIN,
+    FSTAR,
+    INTRINSIC_DTM_MAX,
     INTRINSIC_TDI_SWITCH_GUARD_SECONDS,
     NOMINAL_ARM_LIGHT_TIME_SECONDS,
     NUMBA_AVAILABLE,
@@ -57,10 +65,13 @@ from phenomt_tdi_wdm import (
     _extract_ap_jit,
     _intrinsic_tdi_switch_source_time,
     _stack_spline_coefficients,
+    _spline_eval_stack_at_jit,
+    _spline_interval_jit,
     _unique_sorted_times,
     apply_short_fft_threshold,
     barycenter_time,
     build_constellation_splines,
+    coarsen_partition_sampling,
     extract_ap,
     ftran_spa_only,
     make_ap_spline,
@@ -69,6 +80,7 @@ from phenomt_tdi_wdm import (
     plan_endpoint_taper_flat_time,
     prune_nonincreasing_frequency_samples,
     sky_vectors,
+    spacecraft0_reference_time,
     tdi_frequency_track,
     transform_plan,
     wdm_channel_from_dense,
@@ -89,6 +101,8 @@ PARTITION_FFT_BANDWIDTH_HZ = 1.6e-2
 PARTITION_FFT_ROLL_SECONDS = 1.0e5
 PARTITION_FFT_MARGIN_CYCLES = 3.0
 PARTITION_FFT_NYQUIST_GUARD_LAYERS = 2
+PREPLANNED_RESPONSE_CAP = 4.0e4
+_NUMPY_FFT_OUT = np.lib.NumpyVersion(np.__version__) >= "2.0.0"
 
 
 @dataclass(frozen=True)
@@ -111,6 +125,8 @@ class THMIntrinsicGrid:
     model: IMRPhenomTHM
     response_switch_detector_time: np.ndarray
     exact_response_samples: int
+    phase22_slope: np.ndarray | None = None
+    response_phase22_slope: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -118,7 +134,7 @@ class THMTDIGrid:
     """Folded-carrier TDI quadratures and signed AP representations.
 
     ``time`` is the SSB output/data timestamp ``t``.  The compatibility field
-    ``detector_time`` is the guiding-center retarded source argument
+    ``detector_time`` is the reference-spacecraft retarded source argument
     ``u=t-k.r_0(t)``, not a second output timestamp.
     """
 
@@ -287,6 +303,180 @@ def _ring_data(model: IMRPhenomTHM, modes: tuple[tuple[int, int], ...]) -> tuple
     return np.asarray(ring), np.asarray(damping)
 
 
+def _linear_log_linear_model_grid(
+    model: IMRPhenomT22,
+    start: float,
+    stop: float,
+    tc: float,
+    max_m: int,
+    capacity: int,
+) -> np.ndarray:
+    """Fixed source-time mesh for the smooth intrinsic THM amplitude and phase."""
+
+    mass = model.total_mass
+    step = 0.75 * mass
+    # At fixed lookback time, the Newtonian frequency scales as
+    # |m| M^(-5/8) eta^(-3/8). Scale the early 20 ks cap inversely.
+    cap = min(
+        INTRINSIC_DTM_MAX,
+        20000.0 * (mass / (3.0e5 * TSUN))**(5.0 / 8.0)
+        * (model.eta / (2.0 / 9.0))**(3.0 / 8.0) * (5.0 / max_m),
+    )
+    growth = 0.04
+    dense_start = tc - mass * max(200.0, 1.2 * abs(model.t_cut22))
+    # Moving backwards from dense_start, adjacent log intervals grow by 4%.
+    log_end = max(0, int(np.ceil(np.log(max(cap / step, 1.0)) / np.log1p(growth))))
+    lookback = (step / growth) * np.expm1(np.arange(log_end + 1) * np.log1p(growth))
+    early_end = dense_start - lookback[-1]
+    log_nodes = dense_start - lookback
+    joins = tc + mass * np.array([model.t_early, model.t_cut22, T_CUT_FREQ, 0.0])
+
+    def uniform(origin: float, lower: float, upper: float, stride: float) -> np.ndarray:
+        first = int(np.ceil((lower - origin) / stride))
+        last = int(np.floor((upper - origin) / stride))
+        count = max(0, last - first + 1)
+        if count > capacity:
+            raise RuntimeError("fixed intrinsic waveform grid exceeded capacity")
+        return origin + stride * (first + np.arange(count))
+
+    early = uniform(early_end, start, min(stop, early_end), cap)
+    dense = uniform(tc, max(start, dense_start), stop, step)
+    interior = np.concatenate((early, log_nodes, dense, joins))
+    knots = _unique_sorted_times(np.r_[start, interior[(interior > start) & (interior < stop)], stop])
+    if knots.size > capacity:
+        raise RuntimeError("fixed intrinsic waveform grid exceeded capacity")
+    return knots
+
+
+def _preplanned_response_times(
+    start, stop, tc, mass, ring_frequency, damping_time, generation, capacity,
+    *, early_step_cap=PREPLANNED_RESPONSE_CAP, spin_power_step=0.0,
+):
+    """Place response knots in reference-spacecraft source time u."""
+    stencil = (8.0 if generation == 2 else 4.0) * NOMINAL_ARM_LIGHT_TIME_SECONDS
+    dense_before = math.ceil(stencil / DTMIN) * DTMIN
+    dense_stop = tc + math.ceil((stencil + 10.0*damping_time) / DTMIN) * DTMIN
+    break_time = max(dense_before + DTMIN, 1.3e4*mass)
+    break_step = max(DTMIN, 1.8e3*mass)
+    anchor = max(start, min(stop, dense_stop))
+    knots = [anchor]
+
+    def append(t):
+        if len(knots) >= capacity:
+            raise RuntimeError("pre-planned THM response grid exceeded nsmax")
+        knots.append(t)
+
+    t = anchor
+    while t > start:
+        x = tc - t
+        if x < dense_before:
+            step = min(DTMIN, dense_before - x)
+        elif x < break_time:
+            step = DTMIN + (break_step-DTMIN)*(x-dense_before)/(break_time-dense_before)
+        else:
+            step = break_step*(x/break_time)**(3.0/8.0)
+        if spin_power_step > 0.0 and x >= dense_before:
+            # The integrated leading spin-orbit phase is linear in x**(3/8).
+            earlier = (x**(3.0/8.0)+spin_power_step)**(8.0/3.0)
+            step = min(step, max(DTMIN, earlier-x))
+        t = max(start, t-min(step, early_step_cap))
+        append(t)
+    knots.reverse()
+
+    tail_cap = 2.0e4
+    if ring_frequency > 0.0:
+        tail_cap = min(tail_cap, AP_MAX_PHASE_STEP/(2.0*PI*ring_frequency))
+    tail_cap = max(DTMIN, tail_cap)
+    t, step = anchor, DTMIN
+    while t < stop:
+        step = min(tail_cap, AP_STEP_GROWTH_LIMIT*step)
+        t = min(stop, t+step)
+        append(t)
+    return np.asarray(knots, dtype=np.float64)
+
+
+def _refine_preplanned_response_nulls(knots, mode22, orders, tc, early_stop_u, generation, capacity):
+    """Resolve cells touching an equal-arm null of a live planner track."""
+    if not orders:
+        return knots
+    margin = (8.0 if generation == 2 else 4.0) * NOMINAL_ARM_LIGHT_TIME_SECONDS
+    spacing = PI*FSTAR/(2.0 if generation == 2 else 1.0)
+    lo, hi = float(knots[0]), min(float(knots[-1]), early_stop_u+margin, tc)
+    if hi <= lo:
+        return knots
+    mass = mode22.total_mass
+
+    def frequency(u):
+        return mode22.omega22((u-tc)/mass)/(2.0*PI*mass)
+
+    fhi = frequency(hi)
+    if fhi*max(orders)/2.0 < spacing:
+        return knots
+    flo = frequency(lo)
+    if not 0.0 < flo <= fhi < math.inf:
+        return knots
+    cells = np.zeros(knots.size-1, dtype=bool)
+    last_cell = min(knots.size-1, int(np.searchsorted(knots, early_stop_u)))
+    for emm in orders:
+        first_null = max(1, math.ceil(0.5*emm*flo/spacing))
+        last_null = math.floor(0.5*emm*fhi/spacing)
+        for n in range(first_null, last_null+1):
+            target = 2.0*n*spacing/emm
+            if not flo <= target <= fhi:
+                continue
+            u = brentq(lambda t: frequency(t)-target, lo, hi, xtol=1.0e-4)
+            first = max(0, int(np.searchsorted(knots, u-margin))-1)
+            last = min(last_cell, int(np.searchsorted(knots, u+margin)))
+            cells[first:last] = True
+    indices = np.flatnonzero(cells & (np.diff(knots) > 8.0))
+    if not indices.size:
+        return knots
+    segments = np.ceil((knots[indices+1]-knots[indices])/8.0).astype(np.int64)
+    if knots.size+int(np.sum(segments-1)) > capacity:
+        raise RuntimeError("null-refined THM response grid exceeded nsmax")
+    extra = [np.linspace(knots[i], knots[i+1], count+1)[1:-1] for i, count in zip(indices, segments)]
+    return np.sort(np.concatenate([knots, *extra]))
+
+
+def _partition_endpoint_window(source, shape, total_mass, generation):
+    delay_margin = CONSTELLATION_LIGHT_TIME_SECONDS + (8.0 if generation == 2 else 4.0)*NOMINAL_ARM_LIGHT_TIME_SECONDS
+    start = source.tc-delay_margin-10000.0*total_mass
+    rise = 5000.0*total_mass
+    stop = min(shape.Tobs, source.tc+CONSTELLATION_LIGHT_TIME_SECONDS+1000.0*total_mass)
+    if start <= 0.0:
+        start = min(0.25*stop, max(shape.DT, stop-rise))
+    if start >= stop:
+        start = max(0.0, stop-rise)
+    return start, min(rise, stop-start), stop
+
+
+def _phase22_slope(modes, frequency_hz, hermite_22):
+    if hermite_22 and (2, 2) in modes:
+        return (2.0 * PI) * frequency_hz[modes.index((2, 2))]
+    return None
+
+
+def _carrier_phase_splines(times, modes, phase, phase22_slope=None):
+    return [
+        CubicHermiteSpline(times, row, phase22_slope)
+        if mode == (2, 2) and phase22_slope is not None
+        else make_ap_spline(times, row)
+        for mode, row in zip(modes, phase)
+    ]
+
+
+def _model_phase_splines(intrinsic):
+    return _carrier_phase_splines(
+        intrinsic.waveform_time, intrinsic.modes, intrinsic.model_phase, intrinsic.phase22_slope,
+    )
+
+
+def _thm_response_phase_splines(intrinsic):
+    return _carrier_phase_splines(
+        intrinsic.spline_time, intrinsic.modes, intrinsic.phase, intrinsic.response_phase22_slope,
+    )
+
+
 def build_thm_intrinsic_grid(
     source: SourceParams = SourceParams(),
     shape: WDMShape = WDMShape(),
@@ -296,9 +486,14 @@ def build_thm_intrinsic_grid(
     coefficient_backend: str = "auto",
     tdi_generation: int = 1,
     constellation_override: tuple[np.ndarray, list, list, list] | None = None,
+    intrinsic_grid: str = "linear-log-linear",
+    response_grid: str = "merger-seed",
+    hermite_22: bool = True,
 ) -> tuple[THMIntrinsicGrid, tuple[np.ndarray, list, list, list]]:
     """Build one source grid that is safe for every selected folded carrier."""
 
+    if response_grid not in ("adaptive", "merger-seed"):
+        raise ValueError(f"unknown THM response grid: {response_grid!r}")
     selected_modes = _normalize_modes(modes)
     constellation = (build_constellation_splines(shape) if constellation_override is None
                      else constellation_override)
@@ -337,74 +532,68 @@ def build_thm_intrinsic_grid(
     # detector grid below still checks every carrier independently because
     # their TDI transfer crossings occur at different source times.
     driver = max(planning_models, key=lambda item: item.scale)
-    model_time = _build_intrinsic_model_grid(
-        driver,
-        float(source_bounds[0]),
-        float(source_bounds[1]),
-        source.tc,
-        total_mass,
-        2 * nsmax + 4,
-    )
-    switches: list[float] = []
-    for planning in planning_models:
-        source_switch = _intrinsic_tdi_switch_source_time(
-            planning,
-            model_time,
-            float(model_time[0]),
-            float(model_time[-1]),
-            source.tc,
-            total_mass,
+    if intrinsic_grid == "adaptive":
+        model_time = _build_intrinsic_model_grid(
+            driver, float(source_bounds[0]), float(source_bounds[1]),
+            source.tc, total_mass, 2 * nsmax + 4,
         )
-        switches.append(
-            min(tstop, max(tstart, source_switch - INTRINSIC_TDI_SWITCH_GUARD_SECONDS))
+    elif intrinsic_grid == "linear-log-linear":
+        model_time = _linear_log_linear_model_grid(
+            planning_22, float(source_bounds[0]), float(source_bounds[1]),
+            source.tc, max(mode[1] for mode in selected_modes), 2 * nsmax + 4,
         )
-
-    _, _, kv = sky_vectors(source)
-    const_x = np.ascontiguousarray(p_splines[0].x, dtype=np.float64)
-    p_coeffs = _stack_spline_coefficients(p_splines)
-    kv = np.ascontiguousarray(kv, dtype=np.float64)
-    detector_points: list[float] = []
-    t = tstart
-    last_step = AP_DTM_MAX
-    previous_step = AP_DTM_MAX
-    history_count = 0
-    while True:
-        if len(detector_points) >= nsmax:
-            raise RuntimeError("shared THM detector-response grid exceeded nsmax")
-        detector_points.append(t)
-        if t >= tstop:
-            break
-        proposal = _detector_step_proposal(last_step, previous_step, history_count)
-        candidates: list[float] = []
-        for planning, switch in zip(planning_models, switches):
-            if t < switch:
-                candidates.append(min(AP_DTM_MAX, switch - t))
-            else:
-                candidates.append(
-                    _detector_adaptive_step(
-                        planning,
-                        t,
-                        tstop,
-                        proposal,
-                        source.tc,
-                        total_mass,
-                        abs(planning.omega_ring) / (2.0 * PI * total_mass),
-                        const_x,
-                        p_coeffs,
-                        kv,
-                    )
+    else:
+        raise ValueError(f"unknown THM intrinsic grid: {intrinsic_grid!r}")
+    if response_grid == "merger-seed":
+        switches = [tstop]*len(planning_models)
+        live = tuple(mode for mode in selected_modes if not model._positive_states[mode].zero_by_symmetry)
+        ring, damping = _ring_data(model, live or ((2, 2),))
+        detector_all = _preplanned_response_times(
+            tstart, tstop, source.tc, total_mass, float(np.max(np.abs(ring))),
+            1.0/float(np.min(damping)), tdi_generation, nsmax,
+        )
+        ep, rise, _stop = _partition_endpoint_window(source, shape, total_mass, tdi_generation)
+        end_u = spacecraft0_reference_time(np.array([ep+rise]), source, p_splines)[0]
+        detector_all = _refine_preplanned_response_nulls(
+            detector_all, model.mode22, sorted({m for _, m in live}), source.tc, end_u, tdi_generation, nsmax,
+        )
+    else:
+        switches = []
+        for planning in planning_models:
+            source_switch = _intrinsic_tdi_switch_source_time(
+                planning, model_time, float(model_time[0]), float(model_time[-1]), source.tc, total_mass,
+            )
+            switches.append(min(tstop, max(tstart, source_switch - INTRINSIC_TDI_SWITCH_GUARD_SECONDS)))
+        _, _, kv = sky_vectors(source)
+        const_x = np.ascontiguousarray(p_splines[0].x, dtype=np.float64)
+        p_coeffs = _stack_spline_coefficients(p_splines)
+        kv = np.ascontiguousarray(kv, dtype=np.float64)
+        detector_points: list[float] = []
+        t = tstart
+        last_step = previous_step = AP_DTM_MAX
+        history_count = 0
+        while True:
+            if len(detector_points) >= nsmax:
+                raise RuntimeError("shared THM detector-response grid exceeded nsmax")
+            detector_points.append(t)
+            if t >= tstop:
+                break
+            proposal = _detector_step_proposal(last_step, previous_step, history_count)
+            step = min(
+                min(AP_DTM_MAX, switch-t) if t < switch else _detector_adaptive_step(
+                    planning, t, tstop, proposal, source.tc, total_mass,
+                    abs(planning.omega_ring)/(2.0*PI*total_mass), const_x, p_coeffs, kv,
                 )
-        step = min(candidates)
-        tnext = min(t + max(step, DTMIN), tstop)
-        if tnext <= t:
-            tnext = min(t + DTMIN, tstop)
-        if t >= min(switches):
-            previous_step = last_step
-            last_step = tnext - t
-            history_count += 1
-        t = tnext
-
-    detector_all = np.asarray(detector_points, dtype=np.float64)
+                for planning, switch in zip(planning_models, switches)
+            )
+            tnext = min(t + max(step, DTMIN), tstop)
+            if tnext <= t:
+                tnext = min(t+DTMIN, tstop)
+            if t >= min(switches):
+                previous_step, last_step = last_step, tnext-t
+                history_count += 1
+            t = tnext
+        detector_all = np.asarray(detector_points, dtype=np.float64)
     bary_all = barycenter_time(detector_all, source, p_splines)
     exact = np.zeros(detector_all.size, dtype=bool)
     exact[0] = True
@@ -429,9 +618,14 @@ def build_thm_intrinsic_grid(
     amplitude = np.stack(
         [make_ap_spline(waveform_time, values)(bary_all) for values in model_amplitude]
     )
-    phase = np.stack(
-        [make_ap_spline(waveform_time, values)(bary_all) for values in model_phase]
-    )
+    phase22_slope = _phase22_slope(selected_modes, model_frequency, hermite_22)
+    phase_splines = _carrier_phase_splines(waveform_time, selected_modes, model_phase, phase22_slope)
+    phase = np.stack([spline(bary_all) for spline in phase_splines])
+    response_phase22_slope = None
+    if phase22_slope is not None:
+        # TDI-1 uses the legacy second source mesh. Its Hermite slopes must
+        # come from the same phase interpolant that supplied the ordinates.
+        response_phase22_slope = phase_splines[selected_modes.index((2, 2))].derivative()(bary_all)
     frequency = np.stack(
         [make_ap_spline(waveform_time, values)(bary_all) for values in model_frequency]
     )
@@ -463,6 +657,8 @@ def build_thm_intrinsic_grid(
         model=model,
         response_switch_detector_time=np.asarray(switches),
         exact_response_samples=int(np.count_nonzero(exact)),
+        phase22_slope=phase22_slope,
+        response_phase22_slope=response_phase22_slope,
     )
     return intrinsic, constellation
 
@@ -592,6 +788,16 @@ def _tdi_delays_and_coefficients(
     return delays, coefp, coefc
 
 
+def _intrinsic_endpoint_view(intrinsic: THMIntrinsicGrid) -> THMIntrinsicGrid:
+    # Do not resample the rapid merger onto the coarser response mesh.
+    return replace(
+        intrinsic, spline_time=intrinsic.waveform_time,
+        amplitude=intrinsic.model_amplitude, phase=intrinsic.model_phase,
+        frequency=intrinsic.model_frequency,
+        response_phase22_slope=intrinsic.phase22_slope,
+    )
+
+
 def _response_from_modes(
     times: np.ndarray,
     source: SourceParams,
@@ -600,7 +806,10 @@ def _response_from_modes(
     *,
     extract_carrier_ap: bool,
     tdi_generation: int = 1,
+    intrinsic_source: bool = False,
 ) -> THMTDIGrid:
+    if intrinsic_source and tdi_generation == 1:
+        intrinsic = _intrinsic_endpoint_view(intrinsic)
     geometry = _response_geometry(times, source, constellation)
     arm_length, kr, app, apm, acp, acm = geometry
     projection = folded_projection(source, intrinsic.modes)
@@ -608,13 +817,11 @@ def _response_from_modes(
     raw_m = np.empty((3, ncarrier, times.size), dtype=np.float64)
     raw_mf = np.empty_like(raw_m)
     amp_splines = [make_ap_spline(intrinsic.spline_time, values) for values in intrinsic.amplitude]
-    phase_splines = [make_ap_spline(intrinsic.spline_time, values) for values in intrinsic.phase]
+    model_phase = _model_phase_splines(intrinsic)
 
     if tdi_generation == 2:
         model_amp = [make_ap_spline(intrinsic.waveform_time, row)
                      for row in intrinsic.model_amplitude]
-        model_phase = [make_ap_spline(intrinsic.waveform_time, row)
-                       for row in intrinsic.model_phase]
 
         def polarizations(source_time: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
             live = ((source_time >= intrinsic.waveform_time[0]) &
@@ -634,6 +841,7 @@ def _response_from_modes(
         raw_m[:] = analytic.real
         raw_mf[:] = -analytic.imag
     else:
+        phase_splines = _thm_response_phase_splines(intrinsic)
         for channel, triple in enumerate(TRIPLES):
             delays, coefp, coefc = _tdi_delays_and_coefficients(
                 triple, times, arm_length, kr, app, apm, acp, acm
@@ -651,12 +859,8 @@ def _response_from_modes(
                 raw_m[channel, carrier] = np.sum(hp * coefp + hc * coefc, axis=1)
                 raw_mf[channel, carrier] = np.sum(hpf * coefp + hcf * coefc, axis=1)
 
-    detector_reference = intrinsic.detector_time
-    if times.shape != intrinsic.response_time.shape or not np.array_equal(times, intrinsic.response_time):
-        detector_reference = times
-    reference = np.stack(
-        [np.asarray(spline(detector_reference), dtype=np.float64) for spline in phase_splines]
-    )
+    detector_reference = times - kr[:, 0]
+    reference = np.stack([spline(detector_reference) for spline in model_phase])
     amplitude_at_response = np.stack(
         [np.asarray(spline(times), dtype=np.float64) for spline in amp_splines]
     )
@@ -837,6 +1041,105 @@ def _merge_sparse_channels(
 
 
 @njit(cache=True)
+def _pixel_runs(
+    listn: np.ndarray, listm: np.ndarray, nt: int, nf: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Locate the contiguous packet in each layer (in any layer order)."""
+
+    start = np.full(nf, -1, dtype=np.int64)
+    stop = np.zeros(nf, dtype=np.int64)
+    previous = -1
+    for j in range(listn.size):
+        m = listm[j]
+        n = listn[j]
+        if m < 0 or m >= nf or n < 0 or n >= nt:
+            return start[:0], stop[:0]
+        if m != previous:
+            if start[m] != -1:
+                return start[:0], stop[:0]
+            start[m] = j
+            previous = m
+        elif n != listn[j - 1] + 1:
+            return start[:0], stop[:0]
+        stop[m] = j + 1
+    return start, stop
+
+
+@njit(cache=True)
+def _merge_packet_runs(
+    first_n: np.ndarray, first_v: np.ndarray, first_start: np.ndarray, first_stop: np.ndarray,
+    second_n: np.ndarray, second_v: np.ndarray, second_start: np.ndarray, second_stop: np.ndarray,
+    nt: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    capacity = first_n.size + second_n.size
+    listn = np.empty(capacity, dtype=np.int64)
+    listm = np.empty(capacity, dtype=np.int64)
+    values = np.empty((first_v.shape[0], capacity), dtype=np.float64)
+    j = 0
+    for m in range(first_start.size):
+        a = max(first_start[m], 0)
+        b = max(second_start[m], 0)
+        a_stop = first_stop[m]
+        b_stop = second_stop[m]
+        while a < a_stop or b < b_stop:
+            na = first_n[a] if a < a_stop else nt
+            nb = second_n[b] if b < b_stop else nt
+            listn[j] = min(na, nb)
+            listm[j] = m
+            for c in range(first_v.shape[0]):
+                if na < nb:
+                    values[c, j] = first_v[c, a]
+                elif nb < na:
+                    values[c, j] = second_v[c, b]
+                else:
+                    values[c, j] = first_v[c, a] + second_v[c, b]
+            a += na <= nb
+            b += nb <= na
+            j += 1
+    return listn[:j], listm[:j], values[:, :j]
+
+
+def _merge_sparse_channel_lists(
+    first: Sequence[WDMChannel],
+    second: Sequence[WDMChannel],
+    shape: WDMShape,
+) -> list[WDMChannel]:
+    """Merge shared packet coordinates once, keeping channel values separate."""
+
+    def fallback() -> list[WDMChannel]:
+        return [_merge_sparse_channels(a, b, shape) for a, b in zip(first, second, strict=True)]
+
+    if not first or not second:
+        return fallback()
+    a, b = first[0], second[0]
+    for channels in (first, second):
+        ref = channels[0]
+        if any(
+            not np.array_equal(c.listn, ref.listn) or not np.array_equal(c.listm, ref.listm)
+            or not np.array_equal(c.nmid, ref.nmid) or not np.array_equal(c.nsize, ref.nsize)
+            for c in channels[1:]
+        ):
+            return fallback()
+    if len(first) != len(second) or not a.values.size or not b.values.size:
+        return fallback()
+    a_start, a_stop = _pixel_runs(a.listn, a.listm, shape.nt, shape.nf)
+    b_start, b_stop = _pixel_runs(b.listn, b.listm, shape.nt, shape.nf)
+    if not a_start.size or not b_start.size:
+        return fallback()
+    listn, listm, values = _merge_packet_runs(
+        a.listn, np.stack([c.values for c in first]), a_start, a_stop,
+        b.listn, np.stack([c.values for c in second]), b_start, b_stop, shape.nt,
+    )
+    nmid, nsize = a.nmid.copy(), a.nsize.copy()
+    merge_pixel_plans(nmid, nsize, b.nmid, b.nsize, shape)
+    empty = np.empty(0, dtype=np.float64)
+    return [
+        WDMChannel(empty, empty, empty, nmid.copy(), nsize.copy(), listn.copy(), listm.copy(), v)
+        for v in values
+    ]
+
+
+@njit(cache=True)
 def _accumulate_partition_bins(
     data: np.ndarray,
     fgrid: np.ndarray,
@@ -869,6 +1172,144 @@ def _accumulate_partition_bins(
     return used
 
 
+def _native_packet_block_geometry(block: _THMPartitionSpectrum, shape: WDMShape) -> tuple[int, int]:
+    fft_time = block.sample_dt * block.spectrum.shape[1]
+    dt = shape.DT
+    fft_cols = round(fft_time / dt)
+    origin_col = round(block.block_start / dt)
+    if fft_cols % 2 or fft_cols * dt != fft_time or origin_col * dt != block.block_start:
+        return 0, 0
+    return fft_cols, origin_col
+
+
+@njit(cache=True)
+def _accumulate_aligned_partition_bins(
+    data: np.ndarray,
+    spectrum: np.ndarray,
+    layer: int,
+    heterodyne_layer: int,
+    fft_cols: int,
+    relative_col: int,
+    roots: np.ndarray,
+    frequency_step: float,
+    sample_dt: float,
+    packet_df: float,
+) -> bool:
+    """Gather exact native bins and rotate by the packet/block origin offset."""
+
+    nfft = spectrum.shape[1]
+    width = data.shape[1]
+    half = width // 2
+    stride = fft_cols // width
+    center_bin = (layer - heterodyne_layer) * (fft_cols // 2)
+    # f*DT = layer/2 + offset/width. The layer term is just a sign.
+    phase_bias = ((layer * relative_col) % 2) * half
+    # Restrict the loop to positive physical f and the native Nyquist band.
+    limit = nfft // 2
+    start = max(1 - half, 1 - layer * half, -((limit + center_bin) // stride))
+    stop = min(half, (limit - center_bin) // stride + 1)
+    if start < stop and nfft % 2 == 0:
+        # At exact Nyquist the legacy floating-point comparison can round
+        # either way. Preserve its decision rather than changing edge bins.
+        center = layer * frequency_step
+        heterodyne = heterodyne_layer * frequency_step
+        nyquist = 0.5 / sample_dt
+        if center_bin + start * stride == -limit:
+            if abs(center + start * packet_df - heterodyne) >= nyquist:
+                start += 1
+        if center_bin + (stop - 1) * stride == limit:
+            if abs(center + (stop - 1) * packet_df - heterodyne) >= nyquist:
+                stop -= 1
+    for offset in range(start, stop):
+        native_bin = (center_bin + offset * stride) % nfft
+        rotation = roots[(offset * relative_col + phase_bias) % width]
+        for c in range(data.shape[0]):
+            data[c, offset + half] += spectrum[c, native_bin] * rotation
+    return start < stop
+
+
+def _partition_endpoint_to_wdm(
+    block: _THMPartitionSpectrum,
+    nmid: np.ndarray,
+    nsize: np.ndarray,
+    shape: WDMShape,
+    channel_count: int,
+) -> list[WDMChannel] | None:
+    """Batch a native, unshifted endpoint with one common packet geometry."""
+
+    layers = np.flatnonzero(nsize > 0)
+    if not layers.size:
+        return [_empty_channel(shape) for _ in range(channel_count)]
+    width = int(nsize[layers[0]])
+    center = int(nmid[layers[0]])
+    half = width // 2
+    time_col = center - half
+    nfft = block.spectrum.shape[1]
+    fft_cols, rem = divmod(nfft, shape.nf)
+    origin_col = round(block.block_start / shape.DT)
+    if (
+        block.heterodyne_layer != 0 or block.sample_dt != shape.dt
+        or rem or fft_cols < width or fft_cols % 2 or fft_cols % width
+        or block.block_start != origin_col * shape.DT
+        or width < 2 or width % 2 or time_col < 0 or time_col + width > shape.nt
+        or layers[0] < 1 or layers[-1] >= shape.nf
+        or np.any(nsize[layers] != width) or np.any(nmid[layers] != center)
+    ):
+        return None
+
+    packet_start = time_col * shape.DT
+    packet_stop = packet_start + width * shape.DT
+    frequency = layers * shape.DF
+    layers = layers[
+        (frequency + shape.FB >= block.frequency_min - block.frequency_pad)
+        & (frequency - shape.FB <= block.frequency_max + block.frequency_pad)
+    ]
+    if not layers.size or packet_stop <= block.nonzero_start or packet_start >= block.nonzero_stop:
+        return [_empty_channel(shape) for _ in range(channel_count)]
+
+    local = np.arange(width, dtype=np.int64)
+    offset = local - half
+    omega = np.arange(half + 1, dtype=np.float64) * (2.0 * PI / (width * shape.DT))
+    window = phitilde(omega, shape)[np.abs(offset)]
+    # f * DT = m/2 + offset/width. The origin rotation is a layer sign
+    # times a shared vector, and the same grid gives exact native FFT bins.
+    relative_col = shape.nt + time_col - origin_col
+    window = window * np.exp((2j * PI / width) * ((offset * relative_col) % width))
+    window[0] = 0.0
+    native_offsets = offset * (fft_cols // width)
+    normalization = math.sqrt(PI) / shape.DT
+    batch_size = max(1, (1 << 20) // (channel_count * width))
+    parts = []
+    for first in range(0, layers.size, batch_size):
+        modes = layers[first:first + batch_size]
+        bins = modes[:, None] * (fft_cols // 2) + native_offsets[None, :]
+        # Interior WDM layers always lie strictly inside (0, Nyquist)
+        # except for the first offset bin, suppressed by the Meyer window.
+        data = block.spectrum[:, bins]
+        data[..., 0] = 0.0
+        layer_sign = 1 - 2 * ((modes * relative_col) % 2)
+        data *= window[None, None, :]
+        data *= layer_sign[None, :, None]
+        packet = np.fft.ifft(data, axis=-1)
+        even = ((modes[:, None] + local[None, :]) % 2) == 0
+        imag_sign = 1 - 2 * (modes % 2)
+        parts.append(normalization * np.where(even, packet.real, imag_sign[:, None] * packet.imag))
+
+    values = np.ascontiguousarray(parts[0] if len(parts) == 1 else np.concatenate(parts, axis=1))
+    values = values.reshape(channel_count, -1)
+    mid = np.full(shape.nf, -1, dtype=np.int64)
+    size = np.zeros(shape.nf, dtype=np.int64)
+    mid[layers] = center
+    size[layers] = width
+    listn = np.tile(time_col + local, layers.size)
+    listm = np.repeat(layers, width)
+    empty = np.empty(0, dtype=np.float64)
+    return [
+        WDMChannel(empty, empty, empty, mid.copy(), size.copy(), listn.copy(), listm.copy(), v)
+        for v in values
+    ]
+
+
 def _partition_blocks_to_wdm(
     blocks: Sequence[_THMPartitionSpectrum],
     nmid: np.ndarray,
@@ -883,6 +1324,10 @@ def _partition_blocks_to_wdm(
 
     if frequency_moment_order not in (0, 1) or (frequency_moment_order and not quadratures):
         raise ValueError("frequency moments require quadratures and order 0 or 1")
+    if not quadratures and len(blocks) == 1 and blocks[0].carrier_index == -1:
+        endpoint = _partition_endpoint_to_wdm(blocks[0], nmid, nsize, shape, channel_count)
+        if endpoint is not None:
+            return endpoint
 
     groups: dict[int, list[int]] = {}
     time_pixel = shape.DT
@@ -897,16 +1342,17 @@ def _partition_blocks_to_wdm(
     )
     block_time_lower = np.asarray([block.nonzero_start for block in blocks], dtype=np.float64)
     block_time_upper = np.asarray([block.nonzero_stop for block in blocks], dtype=np.float64)
+    native_geometry = [_native_packet_block_geometry(block, shape) for block in blocks]
     for layer in np.flatnonzero(nsize > 0):
         groups.setdefault(int(nsize[layer]), []).append(int(layer))
     output_nmid = np.full(shape.nf, -1, dtype=np.int64)
     output_nsize = np.zeros(shape.nf, dtype=np.int64)
     listn_parts: list[np.ndarray] = []
     listm_parts: list[np.ndarray] = []
-    value_parts: list[list[np.ndarray]] = [[] for _ in range(channel_count)]
-    quadrature_parts: list[list[np.ndarray]] = [[] for _ in range(channel_count)] if quadratures else []
-    moment_parts: list[list[np.ndarray]] = [[] for _ in range(channel_count)] if frequency_moment_order else []
-    moment_quadrature_parts: list[list[np.ndarray]] = [[] for _ in range(channel_count)] if frequency_moment_order else []
+    value_parts: list[np.ndarray] = []
+    quadrature_parts: list[np.ndarray] = []
+    moment_parts: list[np.ndarray] = []
+    moment_quadrature_parts: list[np.ndarray] = []
 
     for packet_size, layers in groups.items():
         half = packet_size // 2
@@ -916,142 +1362,89 @@ def _partition_blocks_to_wdm(
         omega = np.arange(0, half + 1, dtype=np.float64) * (2.0 * PI * packet_df)
         window = phitilde(omega, shape)[np.abs(base_n - half)]
         window[0] = 0.0
-        scale = math.sqrt(8.0 * PI / 15.0) / (float(packet_size) * time_pixel)
-        for layer in layers:
-            center = int(nmid[layer])
-            packet_start = (float(center) - float(half)) * time_pixel
-            packet_stop = packet_start + float(packet_size) * time_pixel
-            fgrid = float(layer) * frequency_step + offsets * packet_df
-            data = np.zeros((channel_count, packet_size), dtype=np.complex128)
-            used = False
-            layer_lower = float(layer) * frequency_step - frequency_band
-            layer_upper = float(layer) * frequency_step + frequency_band
-            candidate_blocks = np.flatnonzero(
-                (layer_upper >= block_frequency_lower)
-                & (layer_lower <= block_frequency_upper)
-                & (packet_stop > block_time_lower)
-                & (packet_start < block_time_upper)
+        roots = np.exp((2j * PI / packet_size) * base_n)
+        normalization = math.sqrt(PI) / time_pixel
+        # Bound the workspace even when a large set of layers shares one width.
+        batch_size = max(1, (1 << 18) // (channel_count * packet_size))
+        for start in range(0, len(layers), batch_size):
+            batch_layers = np.asarray(layers[start:start + batch_size], dtype=np.int64)
+            time_cols = nmid[batch_layers] - half
+            packet_start = time_cols * time_pixel
+            packet_stop = packet_start + packet_size * time_pixel
+            frequency = batch_layers * frequency_step
+            candidates = (
+                (frequency[:, None] + frequency_band >= block_frequency_lower)
+                & (frequency[:, None] - frequency_band <= block_frequency_upper)
+                & (packet_stop[:, None] > block_time_lower)
+                & (packet_start[:, None] < block_time_upper)
             )
-            for block_index in candidate_blocks:
-                block = blocks[int(block_index)]
-                used |= _accumulate_partition_bins(
-                    data,
-                    fgrid,
-                    block.spectrum,
-                    frequency_step,
-                    block.heterodyne_layer,
-                    block.sample_dt,
-                    observation_time + packet_start - block.block_start,
-                )
-            if not used:
+            data = np.zeros((batch_layers.size, channel_count, packet_size), dtype=np.complex128)
+            used = np.zeros(batch_layers.size, dtype=bool)
+            for j, layer in enumerate(batch_layers):
+                fgrid = None
+                for block_index in np.flatnonzero(candidates[j]):
+                    block = blocks[block_index]
+                    fft_cols, origin_col = native_geometry[block_index]
+                    if fft_cols >= packet_size and fft_cols % packet_size == 0 and packet_size % 2 == 0:
+                        used[j] |= _accumulate_aligned_partition_bins(
+                            data[j], block.spectrum, layer, block.heterodyne_layer, fft_cols,
+                            shape.nt + time_cols[j] - origin_col, roots,
+                            frequency_step, block.sample_dt, packet_df,
+                        )
+                    else:
+                        if fgrid is None:
+                            fgrid = frequency[j] + offsets * packet_df
+                        used[j] |= _accumulate_partition_bins(
+                            data[j], fgrid, block.spectrum, frequency_step,
+                            block.heterodyne_layer, block.sample_dt,
+                            observation_time + packet_start[j] - block.block_start,
+                        )
+            if not np.any(used):
                 continue
-            packet = np.fft.ifft(data * window[np.newaxis, :], axis=1) * packet_size
-            even = ((base_n + layer) % 2) == 0
-            imag_sign = 1.0 if layer % 2 == 0 else -1.0
-            coefficients = scale * np.where(
-                even[np.newaxis, :], packet.real, imag_sign * packet.imag
-            )
-            if quadratures:
-                shifted = scale * np.where(
-                    even[np.newaxis, :], -packet.imag, imag_sign * packet.real
-                )
-            if frequency_moment_order:
-                moment_packet = np.fft.ifft(
-                    data * (window * offsets * packet_df)[np.newaxis, :], axis=1
-                ) * packet_size
-                moment_coefficients = scale * np.where(
-                    even[np.newaxis, :], moment_packet.real, imag_sign * moment_packet.imag
-                )
-                moment_shifted = scale * np.where(
-                    even[np.newaxis, :], -moment_packet.imag, imag_sign * moment_packet.real
-                )
-            output_time = base_n + center - half
-            keep = (output_time >= 0) & (output_time < shape.nt)
-            listn_parts.append(output_time[keep])
-            listm_parts.append(np.full(np.count_nonzero(keep), layer, dtype=np.int64))
-            for channel in range(channel_count):
-                value_parts[channel].append(
-                    np.asarray(coefficients[channel, keep], dtype=np.float64)
-                )
-                if quadratures:
-                    quadrature_parts[channel].append(
-                        np.asarray(shifted[channel, keep], dtype=np.float64)
-                    )
-                if frequency_moment_order:
-                    moment_parts[channel].append(
-                        np.asarray(moment_coefficients[channel, keep], dtype=np.float64)
-                    )
-                    moment_quadrature_parts[channel].append(
-                        np.asarray(moment_shifted[channel, keep], dtype=np.float64)
-                    )
-            output_nmid[layer] = center
-            output_nsize[layer] = packet_size
+            if not np.all(used):
+                data = data[used]
+                batch_layers = batch_layers[used]
+                time_cols = time_cols[used]
+            even = ((batch_layers[:, None, None] + base_n) % 2) == 0
+            imag_sign = 1 - 2 * (batch_layers[:, None, None] % 2)
+            output_time = time_cols[:, None] + base_n
+            keep = ((output_time >= 0) & (output_time < shape.nt)).ravel()
+            listn_parts.append(output_time.ravel()[keep])
+            listm_parts.append(np.repeat(batch_layers, packet_size)[keep])
+            output_nmid[batch_layers] = time_cols + half
+            output_nsize[batch_layers] = packet_size
 
-    if not listn_parts:
-        empty_channels = [_empty_channel(shape) for _ in range(channel_count)]
-        if quadratures:
+            def project(window, real_parts, imag_parts):
+                packet = np.fft.ifft(data * window, axis=-1)
+                real = normalization * np.where(even, packet.real, imag_sign * packet.imag)
+                real_parts.append(real.transpose(1, 0, 2).reshape(channel_count, -1)[:, keep])
+                if imag_parts is not None:
+                    imag = normalization * np.where(even, -packet.imag, imag_sign * packet.real)
+                    imag_parts.append(imag.transpose(1, 0, 2).reshape(channel_count, -1)[:, keep])
+
+            project(window, value_parts, quadrature_parts if quadratures else None)
             if frequency_moment_order:
-                return tuple(
-                    [_empty_channel(shape) for _ in range(channel_count)]
-                    for _ in range(4)
-                )
-            return empty_channels, [_empty_channel(shape) for _ in range(channel_count)]
-        return empty_channels
-    listn = np.concatenate(listn_parts)
-    listm = np.concatenate(listm_parts)
+                project(window * offsets * packet_df, moment_parts, moment_quadrature_parts)
+
+    listn = np.concatenate(listn_parts) if listn_parts else np.empty(0, dtype=np.int64)
+    listm = np.concatenate(listm_parts) if listm_parts else np.empty(0, dtype=np.int64)
     empty = np.empty(0, dtype=np.float64)
-    channels = [
-        WDMChannel(
-            empty,
-            empty,
-            empty,
-            output_nmid.copy(),
-            output_nsize.copy(),
-            listn.copy(),
-            listm.copy(),
-            np.concatenate(value_parts[channel]),
-        )
-        for channel in range(channel_count)
-    ]
-    if not quadratures:
-        return channels
-    quadrature_channels = [
-        WDMChannel(
-            empty,
-            empty,
-            empty,
-            output_nmid.copy(),
-            output_nsize.copy(),
-            listn.copy(),
-            listm.copy(),
-            np.concatenate(quadrature_parts[channel]),
-        )
-        for channel in range(channel_count)
-    ]
-    if not frequency_moment_order:
-        return channels, quadrature_channels
 
-    def moment_channels(parts: list[list[np.ndarray]]) -> list[WDMChannel]:
+    def pack(parts: list[np.ndarray]) -> list[WDMChannel]:
+        values = np.ascontiguousarray(np.concatenate(parts, axis=1)) if parts else np.empty((channel_count, 0))
         return [
-            WDMChannel(
-                empty,
-                empty,
-                empty,
-                output_nmid.copy(),
-                output_nsize.copy(),
-                listn.copy(),
-                listm.copy(),
-                np.concatenate(parts[channel]),
-            )
-            for channel in range(channel_count)
+            WDMChannel(empty, empty, empty, output_nmid.copy(), output_nsize.copy(),
+                       listn.copy(), listm.copy(), v)
+            for v in values
         ]
 
-    return (
-        channels,
-        quadrature_channels,
-        moment_channels(moment_parts),
-        moment_channels(moment_quadrature_parts),
-    )
+    channels = pack(value_parts)
+    if not quadratures:
+        return channels
+    quadrature_channels = pack(quadrature_parts)
+    if not frequency_moment_order:
+        return channels, quadrature_channels
+    return channels, quadrature_channels, pack(moment_parts), pack(moment_quadrature_parts)
 
 
 def _build_response_envelope_splines(
@@ -1063,16 +1456,12 @@ def _build_response_envelope_splines(
 
     real_splines: list = []
     imag_splines: list = []
-    phase_splines: list = []
+    phase_splines = _model_phase_splines(intrinsic)
     for carrier in range(len(tdi.modes)):
         # The response grid resolves the slow detector envelope, not the
         # increasingly rapid carrier phase.  Restore the latter from the
         # independently refined intrinsic spline, as in the C implementation.
-        phase_spline = make_ap_spline(
-            intrinsic.spline_time, intrinsic.phase[carrier]
-        )
-        phase_splines.append(phase_spline)
-        phase = np.asarray(phase_spline(tdi.time), dtype=np.float64)
+        phase = tdi.reference_phase[carrier]
         phasor_conjugate = np.exp(-1j * phase)
         for channel in channel_indices:
             # raw_mf is the +pi/2 folded-carrier response, hence
@@ -1157,6 +1546,194 @@ def _partition_pixel_plans(
     )
 
 
+def _block_sample_bound(
+    start: float, dt: float, count: int, boundary: float, *, right: bool = False,
+) -> int:
+    """Search the original sample lattice without materializing its padded tail."""
+
+    lo, hi = 0, count
+    while lo < hi:
+        mid = (lo + hi) // 2
+        t = start + dt * mid
+        if t < boundary or (right and t == boundary):
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo
+
+
+@njit(cache=True, inline="always")
+def _advance_block_spline(x, t, interval):
+    while interval < x.size - 2 and t >= x[interval + 1]:
+        interval += 1
+    while interval > 0 and t < x[interval]:
+        interval -= 1
+    return interval
+
+
+@njit(cache=True, inline="always")
+def _block_ramp(t, start, stop):
+    if t <= start:
+        return 0.0
+    if t >= stop:
+        return 1.0
+    return 0.5 * (1.0 - math.cos(PI * ((t - start) / (stop - start))))
+
+
+@njit(cache=True)
+def _fill_early_block_samples(
+    out, carrier, first, stop, origin, dt, rise_start, rise_stop, fall_start, fall_stop,
+    heterodyne_omega, response_knots, phase_knots, orbit_knots,
+    real_coeffs, imag_coeffs, phase_coeffs, position_coeffs, propagation,
+):
+    # Only the live interval is traversed. A single response interval lookup
+    # serves both Cartesian components and all channels at a given time.
+    initial_time = origin + dt * first
+    envelope_interval = _spline_interval_jit(response_knots, initial_time)
+    phase_interval = _spline_interval_jit(phase_knots, initial_time)
+    has_orbit = orbit_knots.size > 0
+    orbit_interval = _spline_interval_jit(orbit_knots, initial_time) if has_orbit else 0
+    channel_count = out.shape[0]
+    for j in range(first, stop):
+        t = origin + dt * j
+        u = t
+        if has_orbit:
+            orbit_interval = _advance_block_spline(orbit_knots, t, orbit_interval)
+            x = _spline_eval_stack_at_jit(orbit_knots, position_coeffs, 0, t, orbit_interval)
+            y = _spline_eval_stack_at_jit(orbit_knots, position_coeffs, 1, t, orbit_interval)
+            z = _spline_eval_stack_at_jit(orbit_knots, position_coeffs, 2, t, orbit_interval)
+            u -= x * propagation[0] + y * propagation[1] + z * propagation[2]
+        envelope_interval = _advance_block_spline(response_knots, t, envelope_interval)
+        phase_interval = _advance_block_spline(phase_knots, u, phase_interval)
+        phase = _spline_eval_stack_at_jit(phase_knots, phase_coeffs, carrier, u, phase_interval)
+        phase -= heterodyne_omega * (t - origin)
+        weight = 1.0
+        if rise_stop > rise_start:
+            weight *= _block_ramp(t, rise_start, rise_stop)
+        if fall_stop > fall_start:
+            weight *= 1.0 - _block_ramp(t, fall_start, fall_stop)
+        cp, sp = weight * math.cos(phase), weight * math.sin(phase)
+        for channel in range(channel_count):
+            i = carrier * channel_count + channel
+            re = _spline_eval_stack_at_jit(response_knots, real_coeffs, i, t, envelope_interval)
+            im = _spline_eval_stack_at_jit(response_knots, imag_coeffs, i, t, envelope_interval)
+            out[channel, j] = complex(re * cp - im * sp, re * sp + im * cp)
+
+
+class _EarlyBlockSampler:
+    """Pack shared spline knots once for the early analytic FFT samples."""
+
+    def __init__(self, real, imag, phase, channel_count, *, source=None, p_splines=None):
+        self.splines = real, imag, phase
+        self.channel_count = channel_count
+        self.source = source
+        self.p_splines = p_splines
+        self.packed = None
+        if NUMBA_AVAILABLE and channel_count:
+            if p_splines is None:
+                # Intrinsic polarizations (Tapestry) have no detector time map.
+                orbit_knots = np.empty(0)
+                position_coeffs = np.empty((0, 0, 0))
+                propagation = np.empty(0)
+            else:
+                orbit_knots = p_splines[0].x
+                position_coeffs = _stack_spline_coefficients(p_splines[:3])
+                propagation = sky_vectors(source)[2]
+            self.packed = (
+                real[0].x, phase[0].x, orbit_knots,
+                _stack_spline_coefficients(real), _stack_spline_coefficients(imag),
+                _stack_spline_coefficients(phase), position_coeffs, propagation,
+            )
+
+    def sample(
+        self, carrier, origin, dt, count, live_start, live_stop,
+        rise_start, rise_stop, fall_start, fall_stop, heterodyne_frequency,
+    ):
+        first = _block_sample_bound(origin, dt, count, live_start)
+        stop = _block_sample_bound(origin, dt, count, live_stop, right=True)
+        out = np.zeros((self.channel_count, count), dtype=np.complex128)
+        if first >= stop or not self.channel_count:
+            return out
+        omega = 2.0 * PI * heterodyne_frequency
+        if self.packed is not None:
+            _fill_early_block_samples(
+                out, carrier, first, stop, origin, dt,
+                rise_start, rise_stop, fall_start, fall_stop, omega, *self.packed,
+            )
+        else:
+            real, imag, phase = self.splines
+            times = origin + dt * np.arange(first, stop)
+            weight = np.ones(times.size, dtype=np.float64)
+            if rise_stop > rise_start:
+                weight *= _smooth_step(times, rise_start, rise_stop)
+            if fall_stop > fall_start:
+                weight *= 1.0 - _smooth_step(times, fall_start, fall_stop)
+            u = (spacecraft0_reference_time(times, self.source, self.p_splines)
+                 if self.p_splines is not None else times)
+            phasor = weight * np.exp(1j * (phase[carrier](u) - omega * (times - origin)))
+            for channel in range(self.channel_count):
+                i = carrier * self.channel_count + channel
+                out[channel, first:stop] = (real[i](times) + 1j * imag[i](times)) * phasor
+        return out
+
+
+@lru_cache(maxsize=7)
+def _early_fft_roots(nfft: int) -> np.ndarray:
+    # One table per power-of-two length; the size limits below bound the
+    # total cache at 8 MiB independently of the waveform parameters.
+    quarter = nfft // 4
+    roots = np.empty(nfft, dtype=np.complex128)
+    first = roots[:quarter]
+    np.exp((-2j * PI / nfft) * np.arange(quarter), out=first)
+    roots[quarter:2 * quarter] = -1j * first
+    roots[2 * quarter:3 * quarter] = -first
+    roots[3 * quarter:] = 1j * first
+    return roots
+
+
+@njit(cache=True)
+def _pack_early_fft_residues(work, samples, roots, live_stop):
+    for residue in range(work.shape[1]):
+        for n in range(live_stop):
+            root = roots[residue * n]
+            for channel in range(samples.shape[0]):
+                work[channel, residue, n] = samples[channel, n] * root
+
+
+def _early_block_fft(
+    samples: np.ndarray,
+    origin: float,
+    dt: float,
+    live_end: float,
+) -> np.ndarray:
+    """Transform disposable block samples without changing the native bins."""
+
+    nfft = samples.shape[1]
+    live_stop = _block_sample_bound(origin, dt, nfft, live_end, right=True)
+    if live_stop == 0:
+        return samples
+    width = _next_power_of_two(live_stop)
+    radix = nfft // width
+    if NUMBA_AVAILABLE and 4096 <= nfft <= 262144 and radix >= 4 and not (nfft & (nfft - 1)):
+        # With a zero tail past width, bin k = q*radix + p is bin q of a
+        # width-point FFT modulated by exp(-2*pi*i*p*n/nfft).
+        work = np.zeros((samples.shape[0], radix, width), dtype=np.complex128)
+        _pack_early_fft_residues(work, samples, _early_fft_roots(nfft), live_stop)
+        if _NUMPY_FFT_OUT:
+            np.fft.fft(work, axis=-1, out=work)
+        else:
+            work = np.fft.fft(work, axis=-1)
+        work *= dt
+        samples.reshape(samples.shape[0], width, radix)[:] = work.transpose(0, 2, 1)
+        return samples
+    if _NUMPY_FFT_OUT:
+        np.fft.fft(samples, axis=-1, out=samples)
+    else:
+        samples = np.fft.fft(samples, axis=-1)
+    samples *= dt
+    return samples
+
+
 def _build_partitioned_early_blocks(
     tdi: THMTDIGrid,
     intrinsic: THMIntrinsicGrid,
@@ -1167,6 +1744,8 @@ def _build_partitioned_early_blocks(
     endpoint_rise: float,
     shape: WDMShape,
     *,
+    source: SourceParams,
+    p_splines,
     bandwidth_hz: float,
     roll_seconds: float,
 ) -> tuple[list[_THMPartitionSpectrum], list[THMPartitionBlockDiagnostic], int]:
@@ -1194,6 +1773,10 @@ def _build_partitioned_early_blocks(
         tdi, intrinsic, channel_indices
     )
     channel_count = len(channel_indices)
+    sampler = _EarlyBlockSampler(
+        real_splines, imag_splines, phase_splines, channel_count,
+        source=source, p_splines=p_splines,
+    )
     blocks: list[_THMPartitionSpectrum] = []
     diagnostics: list[THMPartitionBlockDiagnostic] = []
     total_samples = 0
@@ -1294,6 +1877,9 @@ def _build_partitioned_early_blocks(
                     shifted_extent + PARTITION_FFT_NYQUIST_GUARD_LAYERS + 1
                 ),
             )
+            local_bins = coarsen_partition_sampling(
+                local_bins, fmin, fmax, heterodyne_layer, frequency_pad - shape.FB, shape,
+            )
             sample_start = math.floor(nonzero_start / shape.DT) * shape.DT
             support_pixels = max(
                 1, int(math.ceil((nonzero_stop - sample_start) / shape.DT))
@@ -1316,47 +1902,13 @@ def _build_partitioned_early_blocks(
             packet_time_pixels = min(packet_time_pixels, shape.nt)
             sample_dt = shape.DT / float(local_bins)
             sample_count = packet_time_pixels * local_bins
-            sample_times = sample_start + sample_dt * np.arange(sample_count)
-            live = (
-                (sample_times >= nonzero_start)
-                & (sample_times <= nonzero_stop)
-                & (sample_times >= times[0])
-                & (sample_times <= times[-1])
-                & (sample_times <= shape.Tobs)
+            live_end = min(nonzero_stop, float(times[-1]), shape.Tobs)
+            residual = sampler.sample(
+                carrier, sample_start, sample_dt, sample_count,
+                max(nonzero_start, float(times[0])), live_end,
+                rise_start, rise_stop, fall_start, fall_stop, heterodyne_layer * shape.DF,
             )
-            residual = np.zeros(
-                (channel_count, sample_count), dtype=np.complex128
-            )
-            if np.any(live):
-                live_times = sample_times[live]
-                weight = np.ones(live_times.size, dtype=np.float64)
-                if rise_stop > rise_start:
-                    weight *= _smooth_step(live_times, rise_start, rise_stop)
-                if fall_stop > fall_start:
-                    weight *= 1.0 - _smooth_step(live_times, fall_start, fall_stop)
-                phase = np.asarray(phase_splines[carrier](live_times), dtype=np.float64)
-                heterodyne_frequency = float(heterodyne_layer) * shape.DF
-                demodulated_phasor = np.exp(
-                    1j
-                    * (
-                        phase
-                        - 2.0
-                        * PI
-                        * heterodyne_frequency
-                        * (live_times - sample_start)
-                    )
-                )
-                for local_channel in range(channel_count):
-                    spline_index = carrier * channel_count + local_channel
-                    envelope = np.asarray(
-                        real_splines[spline_index](live_times), dtype=np.float64
-                    ) + 1j * np.asarray(
-                        imag_splines[spline_index](live_times), dtype=np.float64
-                    )
-                    residual[local_channel, live] = (
-                        weight * envelope * demodulated_phasor
-                    )
-            spectrum = np.fft.fft(residual, axis=1) * sample_dt
+            spectrum = _early_block_fft(residual, sample_start, sample_dt, live_end)
             blocks.append(
                 _THMPartitionSpectrum(
                     carrier_index=carrier,
@@ -1389,6 +1941,192 @@ def _build_partitioned_early_blocks(
     return blocks, diagnostics, total_samples
 
 
+def _delay_sampled_polarization_sum(
+    times: np.ndarray,
+    source: SourceParams,
+    constellation,
+    channel_indices: Sequence[int],
+    knots: np.ndarray,
+    frequency_bound: np.ndarray,
+    evaluate: Callable[[np.ndarray], np.ndarray],
+    data_dt: float,
+    tdi_generation: int,
+    *,
+    extrapolate_source: bool = False,
+    zero_after_support: bool = False,
+) -> np.ndarray | None:
+    """Interpolate two summed analytic polarizations before applying TDI."""
+
+    if tdi_generation == 1:
+        geometry = _response_geometry(times, source, constellation)
+        terms = [
+            _tdi_delays_and_coefficients(TRIPLES[channel], times, *geometry)
+            for channel in channel_indices
+        ]
+        first_delay = min(float(delays.min()) for delays, _, _ in terms)
+        last_delay = max(float(delays.max()) for delays, _, _ in terms)
+        outside_source = first_delay < knots[0] or last_delay > knots[-1]
+        if zero_after_support and first_delay >= knots[-1]:
+            return np.zeros((len(channel_indices), times.size), dtype=np.complex128)
+        delay_evaluations = sum(delays.size for delays, _, _ in terms)
+        needs_extrapolation = first_delay < knots[0] or (last_delay > knots[-1] and not zero_after_support)
+        if needs_extrapolation and not extrapolate_source:
+            return None
+        lower = max(float(knots[0]), first_delay)
+        upper = min(float(knots[-1]), last_delay)
+    elif tdi_generation == 2:
+        margin = CONSTELLATION_LIGHT_TIME_SECONDS + 8.0 * NOMINAL_ARM_LIGHT_TIME_SECONDS
+        lower = max(float(knots[0]), float(times[0]) - margin)
+        upper = min(float(knots[-1]), float(times[-1]) + margin)
+        delay_evaluations = 3 * 32 * times.size
+    else:
+        raise ValueError("tdi_generation must be 1 or 2")
+    if upper <= lower:
+        return None
+
+    # Resolve each part of the window locally, rather than sampling the
+    # entire endpoint at the cadence required by its ringdown.
+    edges = np.linspace(lower, upper, 33)
+    lo = np.searchsorted(knots, edges[:-1], side="right") - 1
+    hi = np.searchsorted(knots, edges[1:], side="left")
+    local_maximum = np.array([
+        np.max(frequency_bound[a:b]) for a, b in zip(lo, hi)
+    ])
+    inverse_step = np.maximum(2.0 / data_dt, 32.0 * local_maximum)
+    samples_per_segment = np.ceil(np.diff(edges) * inverse_step)
+    count = 1.0 + samples_per_segment.sum()
+    if not count < min(delay_evaluations, 1_000_000):
+        return None
+    source_times = np.concatenate([
+        np.linspace(start, stop, int(ns), endpoint=False)
+        for start, stop, ns in zip(edges[:-1], edges[1:], samples_per_segment)
+    ] + [np.array([upper])])
+    polarization_spline = CubicSpline(source_times, evaluate(source_times), extrapolate=False)
+    if tdi_generation == 1:
+        response = np.empty((len(channel_indices), times.size), dtype=np.complex128)
+        for index, (delays, plus, cross) in enumerate(terms):
+            # Each delay word is monotone across output time. Evaluate one
+            # word at a time in memory order to reuse the spline intervals.
+            words = delays.T
+            if outside_source:
+                sampled = (words >= lower) & (words <= upper)
+                values = np.zeros((*words.shape, 2), dtype=np.complex128)
+                values[sampled] = polarization_spline(words[sampled])
+                # Preserve the original THM spline extrapolation in this tail.
+                outside = ~sampled if not zero_after_support else (~sampled & (words < knots[-1]))
+                if np.any(outside):
+                    values[outside] = evaluate(words[outside])
+            else:
+                values = polarization_spline(words)
+            response[index] = np.sum(plus.T * values[..., 0] + cross.T * values[..., 1], axis=0)
+        return response
+
+    def polarizations(delays: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        live = (delays >= knots[0]) & (delays <= knots[-1])
+        sampled = live & (delays >= lower) & (delays <= upper)
+        values = np.zeros((delays.size, 2), dtype=np.complex128)
+        values[sampled] = polarization_spline(delays[sampled])
+        outside = live & ~sampled
+        if np.any(outside):
+            values[outside] = evaluate(delays[outside])
+        return values[:, 0], values[:, 1]
+
+    return complex_tdi2(
+        times, source.ecliptic_colatitude, source.ecliptic_longitude,
+        constellation[2], polarizations,
+    )[list(channel_indices), 0]
+
+
+def _sampled_thm_endpoint_tdi(
+    times: np.ndarray,
+    source: SourceParams,
+    intrinsic: THMIntrinsicGrid,
+    constellation,
+    channel_indices: Sequence[int],
+    data_dt: float,
+    tdi_generation: int,
+) -> np.ndarray | None:
+    knots = intrinsic.waveform_time
+    amplitude, frequency = intrinsic.model_amplitude, intrinsic.model_frequency
+    phase_splines = _model_phase_splines(intrinsic)
+    amplitude_splines = [make_ap_spline(knots, row) for row in amplitude]
+    projection = folded_projection(source, intrinsic.modes)
+    plus = projection[:, 0] - 1j * projection[:, 1]
+    cross = projection[:, 2] - 1j * projection[:, 3]
+    peak_frequency = np.max(np.abs(frequency), axis=0)
+    frequency_bound = np.maximum(peak_frequency[:-1], peak_frequency[1:])
+
+    def evaluate(source_times: np.ndarray) -> np.ndarray:
+        polarizations = np.zeros((source_times.size, 2), dtype=np.complex128)
+        for amp, phi, p, c in zip(amplitude_splines, phase_splines, plus, cross):
+            carrier = amp(source_times) * np.exp(1j * phi(source_times))
+            polarizations[:, 0] += p * carrier
+            polarizations[:, 1] += c * carrier
+        return polarizations
+
+    return _delay_sampled_polarization_sum(
+        times, source, constellation, channel_indices, knots, frequency_bound,
+        evaluate, data_dt, tdi_generation, extrapolate_source=True,
+    )
+
+
+@njit(cache=True)
+def _sum_tdi1_delayed_carriers(delays, plus, cross, projection, knots, amplitude, phase):
+    """Evaluate the existing source splines and reduce directly to one channel."""
+
+    response = np.empty(delays.shape[0], dtype=np.complex128)
+    for i in range(delays.shape[0]):
+        real = 0.0
+        imag = 0.0
+        for j in range(delays.shape[1]):
+            u = delays[i, j]
+            interval = _spline_interval_jit(knots, u)
+            for mode in range(projection.shape[0]):
+                a = _spline_eval_stack_at_jit(knots, amplitude, mode, u, interval)
+                phi = _spline_eval_stack_at_jit(knots, phase, mode, u, interval)
+                cp, sp = math.cos(phi), math.sin(phi)
+                co = plus[i, j] * projection[mode, 0] + cross[i, j] * projection[mode, 2]
+                si = plus[i, j] * projection[mode, 1] + cross[i, j] * projection[mode, 3]
+                real += a * (co * cp + si * sp)
+                imag += a * (co * sp - si * cp)
+        response[i] = complex(real, imag)
+    return response
+
+
+def _direct_thm_endpoint_tdi(
+    times: np.ndarray,
+    source: SourceParams,
+    intrinsic: THMIntrinsicGrid,
+    constellation,
+    channel_indices: Sequence[int],
+    tdi_generation: int,
+) -> np.ndarray:
+    if tdi_generation == 1 and NUMBA_AVAILABLE:
+        intrinsic = _intrinsic_endpoint_view(intrinsic)
+        knots = intrinsic.spline_time
+        amp = _stack_spline_coefficients(
+            [make_ap_spline(knots, values) for values in intrinsic.amplitude]
+        )
+        phase = _stack_spline_coefficients(_thm_response_phase_splines(intrinsic))
+        projection = folded_projection(source, intrinsic.modes)
+        geometry = _response_geometry(times, source, constellation)
+        response = np.empty((len(channel_indices), times.size), dtype=np.complex128)
+        for index, channel in enumerate(channel_indices):
+            delays, plus, cross = _tdi_delays_and_coefficients(
+                TRIPLES[channel], times, *geometry
+            )
+            response[index] = _sum_tdi1_delayed_carriers(
+                delays, plus, cross, projection, knots, amp, phase
+            )
+        return response
+    direct = _response_from_modes(
+        times, source, intrinsic, constellation,
+        extract_carrier_ap=False, tdi_generation=tdi_generation, intrinsic_source=True,
+    )
+    indices = list(channel_indices)
+    return np.sum(direct.raw_m[indices] - 1j * direct.raw_mf[indices], axis=1)
+
+
 def _build_partition_endpoint_block(
     source: SourceParams,
     intrinsic: THMIntrinsicGrid,
@@ -1403,8 +2141,9 @@ def _build_partition_endpoint_block(
     endpoint_frequency_stop: float,
     shape: WDMShape,
     tdi_generation: int = 1,
+    summed_endpoint: bool | None = None,
 ) -> tuple[_THMPartitionSpectrum, int]:
-    """Build the one direct, all-carrier analytic endpoint transform."""
+    """Build the one full-cadence, all-carrier analytic endpoint transform."""
 
     sample_start = math.floor(endpoint_start / shape.DT) * shape.DT
     support_pixels = max(
@@ -1425,14 +2164,18 @@ def _build_partition_endpoint_block(
     analytic = np.zeros((len(channel_indices), sample_count), dtype=np.complex128)
     if np.any(live):
         live_times = sample_times[live]
-        endpoint_tdi = _response_from_modes(
-            live_times,
-            source,
-            intrinsic,
-            constellation,
-            extract_carrier_ap=False,
-            tdi_generation=tdi_generation,
+        use_sampled_sum = tdi_generation == 2 if summed_endpoint is None else summed_endpoint
+        response = (
+            _sampled_thm_endpoint_tdi(
+                live_times, source, intrinsic, constellation, channel_indices,
+                shape.dt, tdi_generation,
+            )
+            if use_sampled_sum and len(intrinsic.modes) > 1 else None
         )
+        if response is None:
+            response = _direct_thm_endpoint_tdi(
+                live_times, source, intrinsic, constellation, channel_indices, tdi_generation,
+            )
         weight = _smooth_step(
             live_times, endpoint_start, endpoint_start + endpoint_rise
         )
@@ -1442,12 +2185,7 @@ def _build_partition_endpoint_block(
         weight *= 1.0 - _smooth_step(
             live_times, waveform_stop, waveform_stop + shape.dt
         )
-        for local_channel, channel in enumerate(channel_indices):
-            value = np.sum(
-                endpoint_tdi.raw_m[channel] - 1j * endpoint_tdi.raw_mf[channel],
-                axis=0,
-            )
-            analytic[local_channel, live] = weight * value
+        analytic[:, live] = weight * response
     spectrum = np.fft.fft(analytic, axis=1) * shape.dt
     block = _THMPartitionSpectrum(
         carrier_index=-1,
@@ -1478,6 +2216,7 @@ def _generate_partitioned_wdm(
     bandwidth_hz: float,
     roll_seconds: float,
     tdi_generation: int = 1,
+    summed_endpoint: bool | None = None,
 ) -> tuple[dict[str, WDMChannel], dict[str, tuple[THMCarrierFourier, ...]], dict[str, float]]:
     """Complex partitioned-FFT path shared by aligned-spin THM carriers."""
 
@@ -1511,6 +2250,8 @@ def _generate_partitioned_wdm(
         endpoint_start,
         endpoint_rise,
         shape,
+        source=source,
+        p_splines=constellation[2],
         bandwidth_hz=bandwidth_hz,
         roll_seconds=roll_seconds,
     )
@@ -1531,6 +2272,7 @@ def _generate_partitioned_wdm(
         endpoint_frequency_stop,
         shape,
         tdi_generation=tdi_generation,
+        summed_endpoint=summed_endpoint,
     )
     # The physical track does not bound the frequency width introduced by
     # the common endpoint taper.  Retain its measured FFT tail before
@@ -1562,14 +2304,9 @@ def _generate_partitioned_wdm(
     endpoint_channels = _partition_blocks_to_wdm(
         (endpoint_block,), endpoint_mid, endpoint_size, shape, len(channel_indices)
     )
-    channels_out: dict[str, WDMChannel] = {}
-    carrier_fourier: dict[str, tuple[THMCarrierFourier, ...]] = {}
-    for local_channel, channel in enumerate(channel_indices):
-        name = CHANNELS[channel]
-        channels_out[name] = _merge_sparse_channels(
-            early_channels[local_channel], endpoint_channels[local_channel], shape
-        )
-        carrier_fourier[name] = ()
+    merged = _merge_sparse_channel_lists(early_channels, endpoint_channels, shape)
+    channels_out = {CHANNELS[channel]: result for channel, result in zip(channel_indices, merged)}
+    carrier_fourier = {name: () for name in channels_out}
     local_timings["partition_packet_wdm"] = time.perf_counter() - start
     local_timings["partition_blocks"] = float(len(diagnostics) + 1)
     local_timings["partition_early_samples"] = float(early_samples)
@@ -1593,11 +2330,23 @@ def generate_thm_tdi_wdm(
     blend_half_width_layers: float = DEFAULT_WDM_BLEND_HALF_WIDTH_LAYERS,
     tdi_generation: int = 1,
     constellation_override: tuple[np.ndarray, list, list, list] | None = None,
+    intrinsic_grid: str = "linear-log-linear",
+    response_grid: str = "merger-seed",
+    summed_endpoint: bool | None = None,
+    hermite_22: bool = True,
 ) -> THMTDIWDMResult:
     """Generate selected folded THM carriers, X/Y/Z TDI, and sparse WDM.
 
     ``partitioned-fft`` is the production default.  ``spa`` retains the older
-    numerical-SPA plus common endpoint FFT for timing and regression studies.
+    numerical-SPA plus common endpoint FFT for timing and regression studies;
+    it is not accurate enough for high-SNR likelihood or Fisher analyses.
+    The intrinsic and response grids are pre-planned by default. Select
+    ``intrinsic_grid="adaptive", response_grid="adaptive"`` for the old planners.
+    By default, TDI-1 evaluates the delayed carrier splines directly, while
+    multimode TDI-2 samples the summed source polarizations before applying
+    the delays. Set ``summed_endpoint=False`` to use direct TDI-2 for comparison.
+    The 22 phase uses frequency-constrained Hermite interpolation by default.
+    Set ``hermite_22=False`` to use the previous Akima spline.
     """
 
     requested = tuple(channel.upper() for channel in channels)
@@ -1612,6 +2361,14 @@ def generate_thm_tdi_wdm(
         raise ValueError("tdi_generation must be 1 or 2")
     if tdi_generation == 2 and method != "partitioned-fft":
         raise ValueError("TDI-2 currently requires partitioned-fft WDM")
+    if compute_wdm and method == "spa":
+        warnings.warn(
+            "The numerical SPA WDM path is a diagnostic approximation and is "
+            "not accurate enough for high-SNR likelihood or Fisher analyses; "
+            "use wdm_method='partitioned-fft'.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
     timings: dict[str, float] = {}
 
     start = time.perf_counter()
@@ -1623,6 +2380,9 @@ def generate_thm_tdi_wdm(
         coefficient_backend=coefficient_backend,
         tdi_generation=tdi_generation,
         constellation_override=constellation_override,
+        intrinsic_grid=intrinsic_grid,
+        response_grid=response_grid,
+        hermite_22=hermite_22,
     )
     timings["adaptive_ap"] = time.perf_counter() - start
 
@@ -1700,28 +2460,9 @@ def generate_thm_tdi_wdm(
     if method == "partitioned-fft":
         m1, m2, _chi1, _chi2 = source.masses_seconds()
         total_mass = m1 + m2
-        delay_margin = (
-            CONSTELLATION_LIGHT_TIME_SECONDS
-            + (8.0 if tdi_generation == 2 else 4.0) * NOMINAL_ARM_LIGHT_TIME_SECONDS
+        endpoint_start, endpoint_rise, waveform_stop = _partition_endpoint_window(
+            source, shape, total_mass, tdi_generation,
         )
-        endpoint_start = source.tc - delay_margin - 10000.0 * total_mass
-        endpoint_rise = 5000.0 * total_mass
-        waveform_stop = min(
-            shape.Tobs,
-            source.tc + CONSTELLATION_LIGHT_TIME_SECONDS + 1000.0 * total_mass,
-        )
-        if endpoint_start <= 0.0:
-            endpoint_start = min(
-                0.25 * waveform_stop,
-                max(shape.DT, waveform_stop - endpoint_rise),
-            )
-        if endpoint_start >= waveform_stop:
-            # A merger beyond the observation needs no physical plunge block,
-            # but retaining one short complementary end block keeps the same
-            # packet engine and avoids a special finite-observation boundary.
-            endpoint_start = max(0.0, waveform_stop - endpoint_rise)
-        if endpoint_start + endpoint_rise > waveform_stop:
-            endpoint_rise = waveform_stop - endpoint_start
         if endpoint_rise <= 0.0:
             raise ValueError("partition endpoint has no overlap with the observation")
         channels_out, carrier_fourier, partition_timings = _generate_partitioned_wdm(
@@ -1737,6 +2478,7 @@ def generate_thm_tdi_wdm(
             bandwidth_hz=float(partition_bandwidth_hz),
             roll_seconds=float(partition_roll_seconds),
             tdi_generation=tdi_generation,
+            summed_endpoint=summed_endpoint,
         )
         timings.update(partition_timings)
         timings["fast_frequency_domain"] = 0.0
@@ -1830,7 +2572,8 @@ def generate_thm_tdi_wdm(
         int(driver_setup[1]), dtype=np.float64
     )
     endpoint_tdi = _response_from_modes(
-        endpoint_time, source, intrinsic, constellation, extract_carrier_ap=False
+        endpoint_time, source, intrinsic, constellation,
+        extract_carrier_ap=False, intrinsic_source=True,
     )
     rise = float(driver_setup[3])
     taper = np.ones(endpoint_time.size, dtype=np.float64)
@@ -1993,11 +2736,22 @@ def main() -> None:
     parser.add_argument("--tdi-generation", type=int, choices=(1, 2), default=1)
     parser.add_argument("--nsmax", type=int, default=10000)
     parser.add_argument("--coefficient-backend", choices=("auto", "native", "python", "reference"), default="auto")
+    parser.add_argument("--intrinsic-grid", choices=("adaptive", "linear-log-linear"), default="linear-log-linear")
+    parser.add_argument("--response-grid", choices=("adaptive", "merger-seed"), default="merger-seed")
+    parser.add_argument(
+        "--hermite-22", action=argparse.BooleanOptionalAction, default=True,
+        help="use a frequency-constrained spline for the 22 phase (default: enabled)",
+    )
+    parser.add_argument(
+        "--summed-endpoint", action=argparse.BooleanOptionalAction, default=None,
+        help="sample the summed source polarizations before applying endpoint delays "
+        "(default for multimode TDI-2; disabled for TDI-1)",
+    )
     parser.add_argument(
         "--wdm-method",
         choices=("partitioned-fft", "spa"),
         default="partitioned-fft",
-        help="Sparse WDM engine; partitioned-fft is the production default.",
+        help="Sparse WDM engine; SPA is diagnostic only and not accurate enough for high-SNR inference.",
     )
     parser.add_argument("--partition-bandwidth-hz", type=float, default=PARTITION_FFT_BANDWIDTH_HZ)
     parser.add_argument("--partition-roll-seconds", type=float, default=PARTITION_FFT_ROLL_SECONDS)
@@ -2041,6 +2795,10 @@ def main() -> None:
             coefficient_backend=args.coefficient_backend,
             compute_wdm=not args.frequency_domain_only,
             wdm_method=args.wdm_method,
+            intrinsic_grid=args.intrinsic_grid,
+            response_grid=args.response_grid,
+            hermite_22=args.hermite_22,
+            summed_endpoint=args.summed_endpoint,
             partition_bandwidth_hz=args.partition_bandwidth_hz,
             partition_roll_seconds=args.partition_roll_seconds,
             blend_endpoint=args.wdm_blend_endpoint,
