@@ -29,6 +29,7 @@
 
 #define AU 1.4959787e11      // Astronomical Unit in meters
 #define SECSYR 3.15581498e7
+#define LISA_ORBITAL_RESPONSE_MAX_STEP_SECONDS 8.0e4
 #define PARSEC 3.08568025e16    // Parsec in meters
 #define CLIGHT 2.99792458e8     // Speed of light in m/s
 #define sq3 1.7320508075688773
@@ -1079,7 +1080,7 @@ void wavelet_TDI(double Tobs, double *params, gsl_interp_accel **SLacc, gsl_spli
     // This section will need a flag to tell it what waveform type we are computing. For MBHMs the parameters
     // of the signal will impact the time spacing
     
-    Ns = (int)(200.0*Tobs/SECSYR);
+    Ns = (int)ceil(Tobs/LISA_ORBITAL_RESPONSE_MAX_STEP_SECONDS)+1;
     if (Ns < 20) Ns = 20;
     dtx = (Tobs)/(double)(Ns-1);
     dtc = (Tobs+2.0*dtx)/(double)(Ns-1);  // tarray extends beyond observation time to allow for interpolation
@@ -1598,7 +1599,7 @@ void wavelet_TDI_hetT(double Tobs, double *params, gsl_interp_accel **SLacc, gsl
     // This section will need a flag to tell it what waveform type we are computing. For MBHMs the parameters
     // of the signal will impact the time spacing
     
-    Ns = (int)(200.0*Tobs/SECSYR);
+    Ns = (int)ceil(Tobs/LISA_ORBITAL_RESPONSE_MAX_STEP_SECONDS)+1;
     if (Ns < 20) Ns = 20;
     dtx = (Tobs)/(double)(Ns-1);
     dtc = (Tobs+2.0*dtx)/(double)(Ns-1);  // tarray extends beyond observation time to allow for interpolation
@@ -1855,7 +1856,7 @@ void wavelet_TDI_hetF(double Tobs, double *params, gsl_interp_accel **SLacc, gsl
     // This section will need a flag to tell it what waveform type we are computing. For MBHMs the parameters
     // of the signal will impact the time spacing
     
-    Ns = (int)(200.0*Tobs/SECSYR);
+    Ns = (int)ceil(Tobs/LISA_ORBITAL_RESPONSE_MAX_STEP_SECONDS)+1;
     if (Ns < 20) Ns = 20;
     dtx = (Tobs)/(double)(Ns-1);
     dtc = (Tobs+2.0*dtx)/(double)(Ns-1);  // tarray extends beyond observation time to allow for interpolation

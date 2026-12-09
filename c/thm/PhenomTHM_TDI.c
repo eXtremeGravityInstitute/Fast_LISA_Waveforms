@@ -269,8 +269,9 @@ typedef struct
     int last_fail_probe;
 } THMAPStepDiagnostic;
 
-#define dTmax 2.0e5  // maximum time step for TDI extraction
-#define THM_DTM_MAX 1.0e4 // tighter shared AP grid for higher-mode TDI/WDM diagnostics
+#define dTmax LISA_ORBITAL_RESPONSE_MAX_STEP_SECONDS
+#define THM_DTM_MAX LISA_ORBITAL_RESPONSE_MAX_STEP_SECONDS
+#define THM_EXACT_SOURCE_KNOT_STEP 1.0e4 // intrinsic knots added in densely sampled response intervals
 #define dTmin 1.0 // minimum time step for TDI extraction
 #define THM_AP_MAX_PHASE_STEP 100.0 // loose phase-step ceiling for the highest active mode on the new AP grid
 #define THM_AP_PHASE_CURVATURE_TOL 0.25 // radians, midpoint phase-curvature interval test
@@ -948,7 +949,27 @@ void fast_response(double *tarray, int N, double *params, gsl_interp_accel **SLa
 int PhenomTHM_AP(double *params, IMRPhenomTHM *model, IMRPhenomTHMMode *modes, int *nmodes, const IMRPhenomTHMMode *requested_modes, int requested_nmodes, int Nsmax, double *TS, double *tspace, double **mode_amp, double **mode_phase, double **mode_freq, gsl_interp_accel **SPacc, gsl_spline **SPspline, double constellation_tmin, double constellation_tmax);
 int PhenomTHM_AP_DetectorAdaptive(double *params, IMRPhenomTHM *model, IMRPhenomTHMMode *modes, int *nmodes, const IMRPhenomTHMMode *requested_modes, int requested_nmodes, int Nsmax, double *TS, double *tspace, double **mode_amp, double **mode_phase, double **mode_freq, gsl_interp_accel **SPacc, gsl_spline **SPspline, double constellation_tmin, double constellation_tmax, double observation_tmin, double observation_tmax);
 int PhenomTHM_AP_IntrinsicAdaptive(double *params, IMRPhenomTHM *model, IMRPhenomTHMMode *modes, int *nmodes, const IMRPhenomTHMMode *requested_modes, int requested_nmodes, int Nsmax, double *TS, double *tspace, double **mode_amp, double **mode_phase, double **mode_freq, double observation_tmin, double observation_tmax);
-static int thm_ap_intrinsic_tdi_grid(double *params, IMRPhenomTHM *model, IMRPhenomTHMMode *modes, int *nmodes, const IMRPhenomTHMMode *requested_modes, int requested_nmodes, int Nsmax, double *TS, double *tspace, double **mode_amp, double **mode_phase, double **mode_freq, gsl_interp_accel **SPacc, gsl_spline **SPspline, double constellation_tmin, double constellation_tmax, double observation_tmin, double observation_tmax, int allow_preplan);
+typedef struct
+{
+    gsl_spline *amplitude[IMRPHENOMTHM_MAX_MODES];
+    gsl_spline *phase[IMRPHENOMTHM_MAX_MODES];
+    gsl_interp_accel *amplitude_acc[IMRPHENOMTHM_MAX_MODES];
+    gsl_interp_accel *phase_acc[IMRPHENOMTHM_MAX_MODES];
+} THMIntrinsicAPSplineSet;
+
+static void thm_free_intrinsic_ap_splines(THMIntrinsicAPSplineSet *set)
+{
+    for(int k=0; k<IMRPHENOMTHM_MAX_MODES; k++)
+    {
+        if(set->amplitude[k]) gsl_spline_free(set->amplitude[k]);
+        if(set->phase[k]) gsl_spline_free(set->phase[k]);
+        if(set->amplitude_acc[k]) gsl_interp_accel_free(set->amplitude_acc[k]);
+        if(set->phase_acc[k]) gsl_interp_accel_free(set->phase_acc[k]);
+    }
+}
+
+static int thm_first_knot_at_or_after(const double *knots, int n, double t);
+static int thm_ap_intrinsic_tdi_grid(double *params, IMRPhenomTHM *model, IMRPhenomTHMMode *modes, int *nmodes, const IMRPhenomTHMMode *requested_modes, int requested_nmodes, int Nsmax, double *TS, double *tspace, double **mode_amp, double **mode_phase, double **mode_freq, gsl_interp_accel **SPacc, gsl_spline **SPspline, double constellation_tmin, double constellation_tmax, double observation_tmin, double observation_tmax, int allow_preplan, THMIntrinsicAPSplineSet *intrinsic);
 int PhenomTHM_AP_IntrinsicTDIAdaptive(double *params, IMRPhenomTHM *model, IMRPhenomTHMMode *modes, int *nmodes, const IMRPhenomTHMMode *requested_modes, int requested_nmodes, int Nsmax, double *TS, double *tspace, double **mode_amp, double **mode_phase, double **mode_freq, gsl_interp_accel **SPacc, gsl_spline **SPspline, double constellation_tmin, double constellation_tmax, double observation_tmin, double observation_tmax);
 int PhenomTHM_AP_OnDetectorGrid(double *params, IMRPhenomTHM *model, IMRPhenomTHMMode *modes, int *nmodes, const IMRPhenomTHMMode *requested_modes, int requested_nmodes, int Ns, double *TS, double *tspace, double **mode_amp, double **mode_phase, double **mode_freq, gsl_interp_accel **SPacc, gsl_spline **SPspline);
 void thm_projection_coefficients(int ell, int emm, double cosi, double orbital_azimuth, double psi, THMProjection *projection);
@@ -1953,7 +1974,7 @@ int main(int argc, char **argv)
     THMSparseWDMTriplet wdm_tracks;
     const char *mode_spec;
     const char *ap_grid_label;
-    int requested_nmodes, ncarriers;
+    int requested_nmodes, ncarriers, direct_wdm_request;
     int wdm_carrier_index;
     gsl_interp_accel **Aacc, **Pacc;
     gsl_spline **Aspline, **Pspline;
@@ -2087,35 +2108,43 @@ int main(int argc, char **argv)
     params[9] = 0.4;  /* polarization */
     params[10] = 0.3; /* cos inclination */
 
-    if(options.tdi_generation == 2)
+    direct_wdm_request = options.wdm_all_enabled && options.wdm_split_early_fft &&
+        !options.wdm_mode_enabled && !options.diagnostics_enabled &&
+        !options.write_time_domain_files && !options.prewhiten_instrument &&
+        !options.wdm_partition_endpoint && !options.wdm_spline_endpoint &&
+        !options.wdm_split_fft && !options.split_tdi_response &&
+        !options.compare_ap_grid && !options.compare_per_mode_grid &&
+        !options.wdm_split_plan && !options.spa_t1t2_correction &&
+        !options.wdm_spa_endpoint_fft && !options.wdm_blend_endpoint &&
+        !options.wdm_join_time_enabled && !options.write_intrinsic_ap_grid &&
+        !options.use_detector_ap_grid && options.use_intrinsic_tdi_ap_grid &&
+        options.direct_endpoint_tdi;
+    if(options.tdi_generation == 2 ||
+       (direct_wdm_request && options.wdm_endpoint_min_abs_m == 3 &&
+        options.wdm_split_endpoint_margin_cycles == SPLIT_FFT_ENDPOINT_MARGIN_CYCLES_DEFAULT))
     {
         THMObservationContext *context = NULL;
         THMWorkerWorkspace *workspace = NULL;
-        const char *channel_name[3] = {"X2", "Y2", "Z2"};
+        const char *channel_name[3] = {"X", "Y", "Z"};
         char output_name[80];
         int status = 1;
 
-        if(!options.wdm_all_enabled || options.wdm_mode_enabled ||
-           options.diagnostics_enabled || options.write_time_domain_files ||
-           options.prewhiten_instrument || options.wdm_partition_endpoint ||
-           options.wdm_spline_endpoint || options.wdm_split_fft ||
-           options.split_tdi_response || options.compare_ap_grid ||
-           options.compare_per_mode_grid || options.wdm_split_plan ||
-           options.spa_t1t2_correction || options.wdm_spa_endpoint_fft ||
-           options.wdm_blend_endpoint || options.wdm_join_time_enabled ||
-           options.write_intrinsic_ap_grid ||
-           options.use_detector_ap_grid ||
-           !options.use_intrinsic_tdi_ap_grid ||
-           !options.direct_endpoint_tdi)
+        if(options.tdi_generation == 2)
+        {
+            channel_name[0] = "X2";
+            channel_name[1] = "Y2";
+            channel_name[2] = "Z2";
+        }
+        if(!direct_wdm_request)
         {
             fprintf(stderr, "TDI-2 currently requires --wdm-all and the direct complex partition path; legacy diagnostics and prewhitening are not supported.\n");
-            goto tdi2_cleanup;
+            goto direct_wdm_cleanup;
         }
         context = thm_observation_context_create(
             options.kappa0_override_enabled ? options.kappa0_override : 0.0);
-        if(context == NULL) goto tdi2_cleanup;
+        if(context == NULL) goto direct_wdm_cleanup;
         workspace = thm_worker_workspace_create(context);
-        if(workspace == NULL) goto tdi2_cleanup;
+        if(workspace == NULL) goto direct_wdm_cleanup;
         status = generate_thm_tdi_wdm_context(context, workspace, params,
                                                mode_spec, &wdm_tracks);
         if(status == 0)
@@ -2136,9 +2165,10 @@ int main(int argc, char **argv)
             }
         }
         else
-            fprintf(stderr, "TDI-2 THM WDM generation failed: %d\n", status);
+            fprintf(stderr, "TDI-%d THM WDM generation failed: %d\n",
+                    options.tdi_generation, status);
 
-tdi2_cleanup:
+direct_wdm_cleanup:
         thm_worker_workspace_destroy(workspace);
         thm_observation_context_destroy(context);
         thm_sparse_wdm_triplet_free(&wdm_tracks);
@@ -2244,7 +2274,7 @@ tdi2_cleanup:
                                                constellation_tmin, constellation_tmax,
                                                0.0, Tobs,
                                                thm_wdm_split_early_fft_enabled &&
-                                               !thm_wdm_full_fft_reference_enabled);
+                                               !thm_wdm_full_fft_reference_enabled, NULL);
         ap_grid_label = thm_intrinsic_tdi_include_delay_zero_grid ?
                         "intrinsic-tdi" : "intrinsic-tdi-no-delay-zero";
     }
@@ -5459,9 +5489,10 @@ static int thm_build_fast_response_envelope_cache(
 {
     double complex *channel[3] = {NULL, NULL, NULL};
     double *real_value = NULL, *imag_value = NULL, *reference_time = NULL;
+    const gsl_interp_type *interp = n >= 5 ? gsl_interp_akima : gsl_interp_linear;
     int i, k, ch, status = 0;
 
-    if(context == NULL || workspace == NULL || source == NULL || n < 5 ||
+    if(context == NULL || workspace == NULL || source == NULL || n < 2 ||
        detector_time == NULL || cache == NULL)
         return 1;
     thm_fast_response_envelope_cache_free(cache);
@@ -5523,9 +5554,9 @@ static int thm_build_fast_response_envelope_cache(
                 real_value[i] = creal(envelope);
                 imag_value[i] = cimag(envelope);
             }
-            cache->real_spline[q] = gsl_spline_alloc(gsl_interp_akima,
+            cache->real_spline[q] = gsl_spline_alloc(interp,
                                                        (size_t)n);
-            cache->imag_spline[q] = gsl_spline_alloc(gsl_interp_akima,
+            cache->imag_spline[q] = gsl_spline_alloc(interp,
                                                        (size_t)n);
             cache->real_acc[q] = gsl_interp_accel_alloc();
             cache->imag_acc[q] = gsl_interp_accel_alloc();
@@ -5680,6 +5711,7 @@ static int thm_direct_partitioned_wdm_context(
     gsl_spline **Aspline,
     gsl_interp_accel **Pacc,
     gsl_spline **Pspline,
+    THMIntrinsicAPSplineSet *intrinsic,
     double time_start,
     double time_stop,
     double endpoint_start,
@@ -5694,7 +5726,7 @@ static int thm_direct_partitioned_wdm_context(
     THMWDMGridInfo grid;
     THMFastPartitionPlan plan;
     THMFastPartitionBlockSpec *spec = NULL;
-    THMFastPartitionSource source;
+    THMFastPartitionSource source, endpoint_source;
     THMFastResponseEnvelopeCache response_envelope;
     THMSparseWDMTriplet endpoint_tracks;
     double *track_time = NULL, *fcenter = NULL;
@@ -6051,6 +6083,17 @@ static int thm_direct_partitioned_wdm_context(
      */
     source.time_start = thm_response_spline_tmin;
     source.time_stop = thm_response_spline_tmax;
+    endpoint_source = source;
+    if(intrinsic != NULL && intrinsic->amplitude[0] != NULL)
+    {
+        const gsl_spline *spline = intrinsic->amplitude[0];
+        endpoint_source.Aacc = intrinsic->amplitude_acc;
+        endpoint_source.Aspline = intrinsic->amplitude;
+        endpoint_source.Pacc = intrinsic->phase_acc;
+        endpoint_source.Pspline = intrinsic->phase;
+        endpoint_source.time_start = spline->x[0];
+        endpoint_source.time_stop = spline->x[spline->size-1];
+    }
     if(getenv("THM_PARTITION_DEBUG") != NULL)
         fprintf(stderr,
                 "THM_PARTITION_DEBUG intrinsic_domain %.15e %.15e response_domain %.15e %.15e endpoint %.15e rise %.15e waveform_stop %.15e\n",
@@ -6060,16 +6103,30 @@ static int thm_direct_partitioned_wdm_context(
 
     if(use_complex_envelope)
     {
+        const double blend_end = endpoint_start+endpoint_rise;
+        const int before = thm_first_knot_at_or_after(response_time, ns, blend_end);
+        double *envelope_time;
         if(response_time[0] > time_start ||
-           response_time[ns-1] < endpoint_start+endpoint_rise)
+           before < 1 || before >= ns)
         {
             status = 16;
             goto cleanup;
         }
+        /* Keep the last interpolation knot at the blend boundary, not in
+         * the interval owned entirely by the endpoint FFT. */
+        envelope_time = malloc((size_t)(before+1)*sizeof(*envelope_time));
+        if(envelope_time == NULL)
+        {
+            status = 17;
+            goto cleanup;
+        }
+        memcpy(envelope_time, response_time, (size_t)before*sizeof(*envelope_time));
+        envelope_time[before] = blend_end;
         stage_start = clock();
         status = thm_build_fast_response_envelope_cache(
-            context, workspace, &source, ns, response_time,
+            context, workspace, &source, before+1, envelope_time,
             params[7], params[8], &response_envelope);
+        free(envelope_time);
         if(status != 0)
         {
             status = 50+status;
@@ -6077,6 +6134,10 @@ static int thm_direct_partitioned_wdm_context(
         }
         envelope_seconds =
             (double)(clock()-stage_start)/(double)CLOCKS_PER_SEC;
+        if(getenv("THM_PARTITION_DEBUG") != NULL)
+            fprintf(stderr, "THM_PARTITION_DEBUG envelope_knots %d planned_knots %d last %.15e blend_end %.15e endpoint_intrinsic_knots %zu\n",
+                    before+1, ns, response_envelope.time[before], blend_end,
+                    endpoint_source.Aspline[0]->size);
     }
 
     stage_start = clock();
@@ -6170,7 +6231,7 @@ static int thm_direct_partitioned_wdm_context(
         }
         nfft = K*grid.frequency_layers;
         thm_complex_tdi_fft_block_init(&endpoint);
-        source.selected_carrier = -1;
+        endpoint_source.selected_carrier = -1;
         stage_start = clock();
         /* The physical ringdown is already negligible at time_stop.  Use a
          * one-sample numerical close rather than the ordinary 100 ks block
@@ -6178,14 +6239,14 @@ static int thm_direct_partitioned_wdm_context(
          * endpoint interval and suppress the signal being transformed. */
         if(source_sample_fraction > 0.0)
             status = thm_build_complex_tdi_fft_block_interpolated_context(
-                context, workspace, thm_fast_partition_polarizations, &source,
+                context, workspace, thm_fast_partition_polarizations, &endpoint_source,
                 params[7], params[8], nfft, endpoint_sample_start,
                 grid.sample_dt, source_sample_fraction*grid.sample_dt, 0.0,
                 endpoint_start, endpoint_start+endpoint_rise,
                 time_stop, time_stop+grid.sample_dt, &endpoint);
         else
             status = thm_build_complex_tdi_fft_block_context(
-                context, workspace, thm_fast_partition_polarizations, &source,
+                context, workspace, thm_fast_partition_polarizations, &endpoint_source,
                 params[7], params[8], nfft, endpoint_sample_start,
                 grid.sample_dt, 0.0,
                 endpoint_start, endpoint_start+endpoint_rise,
@@ -6275,7 +6336,8 @@ static int thm_direct_partitioned_wdm_context(
                     workspace->SLacc, (gsl_spline **)context->SLspline,
                     workspace->SPacc, (gsl_spline **)context->SPspline,
                     workspace->SVacc, (gsl_spline **)context->SVspline,
-                    Aacc, Aspline, Pacc, Pspline, xd, yd, zd);
+                    endpoint_source.Aacc, endpoint_source.Aspline,
+                    endpoint_source.Pacc, endpoint_source.Pspline, xd, yd, zd);
                 for(q=0; q<nfft; q++)
                 {
                     double weight = split_smooth_step(
@@ -7085,6 +7147,7 @@ static int generate_thm_tdi_products(const THMObservationContext *context,
     IMRPhenomTHMMode requested_modes[IMRPHENOMTHM_MAX_MODES];
     THMProjection projection[IMRPHENOMTHM_MAX_MODES];
     THMFoldedCarrier carrier[IMRPHENOMTHM_MAX_MODES];
+    THMIntrinsicAPSplineSet intrinsic = {0};
     gsl_interp_accel **SLacc, **SPacc, **SVacc;
     gsl_spline **SLspline, **SPspline, **SVspline;
     gsl_interp_accel **Aacc, **Pacc;
@@ -7196,7 +7259,14 @@ static int generate_thm_tdi_products(const THMObservationContext *context,
                                                constellation_tmax,
                                                0.0, Tobs,
                                                thm_wdm_split_early_fft_enabled &&
-                                               !thm_wdm_full_fft_reference_enabled);
+                                               !thm_wdm_full_fft_reference_enabled,
+                                               thm_wdm_fast_complex_partition_enabled &&
+                                               thm_wdm_split_early_fft_enabled &&
+                                               !thm_wdm_full_fft_reference_enabled &&
+                                               !thm_fourier_fixed_response_grid_enabled &&
+                                               !thm_fourier_direct_response_grid_intrinsic_enabled &&
+                                               out_tracks != NULL && out_fourier == NULL ?
+                                               &intrinsic : NULL);
         if(Ns < 4 || nmodes < 1) goto cleanup;
 
         if(thm_fourier_fixed_response_grid_enabled)
@@ -7372,7 +7442,7 @@ static int generate_thm_tdi_products(const THMObservationContext *context,
          * Start the first partition where the response spline is defined. */
         direct_status = thm_direct_partitioned_wdm_context(
             context, workspace, Ns_response, TS, mode_freq, params,
-            ncarriers, carrier, Aacc, Aspline, Pacc, Pspline,
+            ncarriers, carrier, Aacc, Aspline, Pacc, Pspline, &intrinsic,
             fmax(0.0, TS[0]), waveform_stop, endpoint_start, endpoint_rise,
             split_bandwidth, SPLIT_FFT_ROLL_SECONDS, out_tracks,
             &direct_fft_samples, &direct_blocks);
@@ -7418,7 +7488,10 @@ static int generate_thm_tdi_products(const THMObservationContext *context,
                                               ncarriers, carrier,
                                               SLacc, SLspline, SPacc, SPspline,
                                               SVacc, SVspline,
-                                              Aacc, Aspline, Pacc, Pspline,
+                                              intrinsic.amplitude[0] ? intrinsic.amplitude_acc : Aacc,
+                                              intrinsic.amplitude[0] ? intrinsic.amplitude : Aspline,
+                                              intrinsic.phase[0] ? intrinsic.phase_acc : Pacc,
+                                              intrinsic.phase[0] ? intrinsic.phase : Pspline,
                                               wdms,
                                               thm_wdm_join_override_enabled,
                                               thm_wdm_join_override_time,
@@ -7465,6 +7538,7 @@ static int generate_thm_tdi_products(const THMObservationContext *context,
     status = 0;
 
 cleanup:
+    thm_free_intrinsic_ap_splines(&intrinsic);
     if(Aacc != NULL)
     {
         for(k=0; k<nmodes; k++)
@@ -8673,7 +8747,7 @@ int phenomt_tdi_legacy_main(void) {
     
     // this extracts the time domain amplitude and phase on a coarse grid.
     // The spacing is chosen so that the maximum spacing between points is
-    // dTmax 1.0e5 seconds (roughly a day). The spacing gets finer around merger.
+    // dTmax is the orbital cap. The spacing gets finer around merger.
     
     // holds information needed to do fast time -> frequency mapping
     setup = double_vector(7);
@@ -18235,17 +18309,13 @@ int thm_append_preplanned_intrinsic_grid(const IMRPhenomTHM *model, double tc,
     double lo, double hi, double *time, int *n, int capacity)
 {
     const double mass = model->Mtot;
-    const double reference_mass = 3.0e5*TSUN;
     const double step = 0.75 * mass, growth = 0.04;
     const double dense_start = tc - mass * fmax(200.0, 1.2*fabs(model->mode22.tCut22));
     const double joins[] = {model->mode22.tEarly, model->mode22.tCut22, tCUT_Freq, 0.0};
-    double cap, early_end, j, last, t;
-    int max_m = 1, i, log_intervals;
+    const double cap = LISA_ORBITAL_RESPONSE_MAX_STEP_SECONDS;
+    double early_end, j, last, t;
+    int i, log_intervals;
 
-    for(i=0; i<model->nmodes; i++)
-        if(model->modes[i].abs_emm > max_m) max_m = model->modes[i].abs_emm;
-    cap = fmin(2.0e5, 2.0e4 * pow(mass / reference_mass, 5.0/8.0) *
-               pow(model->eta / (2.0/9.0), 3.0/8.0) * (5.0/max_m));
     log_intervals = (int)ceil(log(fmax(cap / step, 1.0)) / log1p(growth));
     early_end = dense_start - step/growth * expm1(log_intervals * log1p(growth));
     last = floor((fmin(hi, early_end) - early_end) / cap);
@@ -18387,10 +18457,10 @@ static int thm_response_sample_should_be_exact(const double *tspace, int Ns, int
         return 1;
     }
 
-    eps = 1.0e-10*THM_DTM_MAX;
+    eps = 1.0e-10*THM_EXACT_SOURCE_KNOT_STEP;
     left_dt = tspace[i]-tspace[i-1];
     right_dt = tspace[i+1]-tspace[i];
-    if(left_dt < THM_DTM_MAX-eps || right_dt < THM_DTM_MAX-eps)
+    if(left_dt < THM_EXACT_SOURCE_KNOT_STEP-eps || right_dt < THM_EXACT_SOURCE_KNOT_STEP-eps)
     {
         return 1;
     }
@@ -18475,7 +18545,7 @@ static double thm_intrinsic_tdi_switch_source_time(const IMRPhenomTHM *model,
      *      needs them.
      *
      * A full detector-aware interval test everywhere is safe but expensive,
-     * because it probes every active mode at every 10 ks interval over a
+     * because it probes every active mode at every orbital interval over a
      * one-year observation.  Instead, locate the onset of the difficult region
      * on the sparse intrinsic source-time grid, then switch the response grid
      * to the full detector-aware planner only for the tail.
@@ -18623,7 +18693,7 @@ static int thm_keep_endpoint_source_knots(const IMRPhenomTHM *model,
     return out;
 }
 
-static int thm_ap_intrinsic_tdi_grid(double *params, IMRPhenomTHM *model, IMRPhenomTHMMode *modes, int *nmodes, const IMRPhenomTHMMode *requested_modes, int requested_nmodes, int Nsmax, double *TS, double *tspace, double **mode_amp, double **mode_phase, double **mode_freq, gsl_interp_accel **SPacc, gsl_spline **SPspline, double constellation_tmin, double constellation_tmax, double observation_tmin, double observation_tmax, int allow_preplan)
+static int thm_ap_intrinsic_tdi_grid(double *params, IMRPhenomTHM *model, IMRPhenomTHMMode *modes, int *nmodes, const IMRPhenomTHMMode *requested_modes, int requested_nmodes, int Nsmax, double *TS, double *tspace, double **mode_amp, double **mode_phase, double **mode_freq, gsl_interp_accel **SPacc, gsl_spline **SPspline, double constellation_tmin, double constellation_tmax, double observation_tmin, double observation_tmax, int allow_preplan, THMIntrinsicAPSplineSet *intrinsic)
 {
     double m1, m2, chi1, chi2, Mtot, eta, tc, distance;
     double t, tnext, tstart, tstop, post_merger_stop;
@@ -18647,7 +18717,7 @@ static int thm_ap_intrinsic_tdi_grid(double *params, IMRPhenomTHM *model, IMRPhe
     const int preplanned = allow_preplan &&
         (adaptive_option == NULL || atoi(adaptive_option) == 0);
     double seed_cap = seed_cap_text != NULL ? strtod(seed_cap_text, NULL) :
-        (preplanned ? 4.0e4 : 0.0);
+        (preplanned ? LISA_ORBITAL_RESPONSE_MAX_STEP_SECONDS : 0.0);
     double *response_seed = NULL;
     int seed_next = -1;
     int seed_only = 0;
@@ -18706,8 +18776,8 @@ static int thm_ap_intrinsic_tdi_grid(double *params, IMRPhenomTHM *model, IMRPhe
      *     source-time intrinsic grid.
      *   - The public response grid is kept at the slow TDI/orbit cadence while
      *     that intrinsic grid is smooth, and the AP values are interpolated onto
-     *     those 10 ks response samples.
-     *   - Once the intrinsic grid itself wants sub-10 ks spacing, or the highest
+     *     those orbit-cadence response samples.
+     *   - Once the intrinsic grid itself wants spacing below the orbital cap, or the highest
      *     active mode approaches the first equal-arm transfer-zero family, the
      *     response grid switches to the full detector-aware planner.  Those dense
      *     tail response samples are inserted into the source grid and copied
@@ -18776,8 +18846,8 @@ static int thm_ap_intrinsic_tdi_grid(double *params, IMRPhenomTHM *model, IMRPhe
         {
             fprintf(spacing_diag, "# Intrinsic/TDI AP spacing diagnostic for PhenomTHM_AP_IntrinsicTDIAdaptive\n");
             fprintf(spacing_diag, "# The expensive THM seed grid is source time and tracks smooth intrinsic AP structure.\n");
-            fprintf(spacing_diag, "# The response grid later uses 10 ks detector-time cadence before the source-aware switch, then the full detector/TDI delay-zero planner in the tail.\n");
-            fprintf(spacing_diag, "# Response samples from detector intervals denser than THM_DTM_MAX are inserted into the model grid and copied exactly.\n");
+            fprintf(spacing_diag, "# The response grid uses a %.0f s orbital cap before the source-aware switch, then the detector/TDI delay-zero planner.\n", THM_DTM_MAX);
+            fprintf(spacing_diag, "# Response samples from intervals below %.0f s are inserted into the model grid and copied exactly.\n", THM_EXACT_SOURCE_KNOT_STEP);
             fprintf(spacing_diag, "# equal-arm delay-zero response-grid guard %s\n",
                     thm_intrinsic_tdi_include_delay_zero_grid ? "enabled" : "disabled");
             fprintf(spacing_diag, "# reason labels: 0 ok, 1 endpoint_fractional_frequency_step, 2 equal_arm_delay_zero_crossing, 3 phase_curvature, 4 relative_frequency_curvature, 5 endpoint_fractional_amplitude_step, 6 relative_amplitude_curvature\n");
@@ -18884,11 +18954,14 @@ static int thm_ap_intrinsic_tdi_grid(double *params, IMRPhenomTHM *model, IMRPhe
         response_seed = malloc((size_t)Nsmax*sizeof(*response_seed));
         nseed = response_seed != NULL ? thm_merger_response_seed(
             model, tc, Mtot, tstart, tstop, seed_cap, response_seed, Nsmax) : 0;
-        if(nseed >= 2 && preplanned && seed_cap_text == NULL)
+        if(nseed >= 2 && preplanned && seed_cap_text == NULL && intrinsic == NULL)
         {
+            /* Legacy diagnostic callers still build their AP splines on TS. */
             nseed = thm_keep_endpoint_source_knots(model, tc, Mtot, tstart, tstop,
                 TS_model, Ns_model, response_seed, nseed, Nsmax, params, SPacc, SPspline);
         }
+        else if(nseed >= 2 && preplanned && seed_cap_text == NULL)
+            gsl_sort(response_seed, 1, (size_t)nseed);
         if(nseed >= 2 && preplanned && seed_cap_text == NULL && thm_intrinsic_tdi_include_delay_zero_grid)
         {
             double path = (thm_tdi_generation == 2 ? 8.0 : 4.0)*THM_TDI_LARM_NOMINAL_SECONDS;
@@ -19311,6 +19384,22 @@ static int thm_ap_intrinsic_tdi_grid(double *params, IMRPhenomTHM *model, IMRPhe
                     if(k == 0) thm_last_intrinsic_tdi_interpolated_samples++;
                 }
             }
+            if(intrinsic != NULL)
+            {
+                intrinsic->amplitude[k] = Aspline_local;
+                intrinsic->phase[k] = Pspline_local;
+                intrinsic->amplitude_acc[k] = gsl_interp_accel_alloc();
+                intrinsic->phase_acc[k] = gsl_interp_accel_alloc();
+                Aspline_local = gsl_spline_alloc(interp_type, Ns_model);
+                Pspline_local = gsl_spline_alloc(interp_type, Ns_model);
+                if(intrinsic->amplitude_acc[k] == NULL ||
+                   intrinsic->phase_acc[k] == NULL ||
+                   Aspline_local == NULL || Pspline_local == NULL)
+                {
+                    fprintf(stderr, "allocation failure while retaining intrinsic endpoint splines\n");
+                    exit(1);
+                }
+            }
         }
 
         gsl_spline_free(Aspline_local);
@@ -19337,7 +19426,7 @@ int PhenomTHM_AP_IntrinsicTDIAdaptive(double *params, IMRPhenomTHM *model, IMRPh
     return thm_ap_intrinsic_tdi_grid(params, model, modes, nmodes, requested_modes,
         requested_nmodes, Nsmax, TS, tspace, mode_amp, mode_phase, mode_freq,
         SPacc, SPspline, constellation_tmin, constellation_tmax, observation_tmin,
-        observation_tmax, 0);
+        observation_tmax, 0, NULL);
 }
 
 int PhenomTHM_AP_OnDetectorGrid(double *params, IMRPhenomTHM *model, IMRPhenomTHMMode *modes, int *nmodes, const IMRPhenomTHMMode *requested_modes, int requested_nmodes, int Ns, double *TS, double *tspace, double **mode_amp, double **mode_phase, double **mode_freq, gsl_interp_accel **SPacc, gsl_spline **SPspline)

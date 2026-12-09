@@ -38,7 +38,7 @@ except ImportError:
         return lambda function: function
 
 from phenomthm import DEFAULT_POSITIVE_MODES, IMRPhenomTHM
-from phenomt22 import IMRPhenomT22, TSUN
+from phenomt22 import IMRPhenomT22
 from tdi2_response import complex_tdi2
 from phenomt_tdi_wdm import (
     AP_DTM_MAX,
@@ -48,11 +48,12 @@ from phenomt_tdi_wdm import (
     DEFAULT_WDM_BLEND_ENDPOINT,
     DEFAULT_WDM_BLEND_HALF_WIDTH_LAYERS,
     DTMIN,
+    EXACT_SOURCE_KNOT_STEP,
     FSTAR,
-    INTRINSIC_DTM_MAX,
     INTRINSIC_TDI_SWITCH_GUARD_SECONDS,
     NOMINAL_ARM_LIGHT_TIME_SECONDS,
     NUMBA_AVAILABLE,
+    ORBITAL_RESPONSE_MAX_STEP,
     RESPONSE_LATE_MARGIN_SECONDS,
     SHORTFFT_MERGER_TAPER_MARGIN_SECONDS,
     SourceParams,
@@ -101,7 +102,6 @@ PARTITION_FFT_BANDWIDTH_HZ = 1.6e-2
 PARTITION_FFT_ROLL_SECONDS = 1.0e5
 PARTITION_FFT_MARGIN_CYCLES = 3.0
 PARTITION_FFT_NYQUIST_GUARD_LAYERS = 2
-PREPLANNED_RESPONSE_CAP = 4.0e4
 _NUMPY_FFT_OUT = np.lib.NumpyVersion(np.__version__) >= "2.0.0"
 
 
@@ -308,20 +308,13 @@ def _linear_log_linear_model_grid(
     start: float,
     stop: float,
     tc: float,
-    max_m: int,
     capacity: int,
 ) -> np.ndarray:
     """Fixed source-time mesh for the smooth intrinsic THM amplitude and phase."""
 
     mass = model.total_mass
     step = 0.75 * mass
-    # At fixed lookback time, the Newtonian frequency scales as
-    # |m| M^(-5/8) eta^(-3/8). Scale the early 20 ks cap inversely.
-    cap = min(
-        INTRINSIC_DTM_MAX,
-        20000.0 * (mass / (3.0e5 * TSUN))**(5.0 / 8.0)
-        * (model.eta / (2.0 / 9.0))**(3.0 / 8.0) * (5.0 / max_m),
-    )
+    cap = ORBITAL_RESPONSE_MAX_STEP
     growth = 0.04
     dense_start = tc - mass * max(200.0, 1.2 * abs(model.t_cut22))
     # Moving backwards from dense_start, adjacent log intervals grow by 4%.
@@ -350,7 +343,7 @@ def _linear_log_linear_model_grid(
 
 def _preplanned_response_times(
     start, stop, tc, mass, ring_frequency, damping_time, generation, capacity,
-    *, early_step_cap=PREPLANNED_RESPONSE_CAP, spin_power_step=0.0,
+    *, early_step_cap=ORBITAL_RESPONSE_MAX_STEP, spin_power_step=0.0,
 ):
     """Place response knots in reference-spacecraft source time u."""
     stencil = (8.0 if generation == 2 else 4.0) * NOMINAL_ARM_LIGHT_TIME_SECONDS
@@ -540,7 +533,7 @@ def build_thm_intrinsic_grid(
     elif intrinsic_grid == "linear-log-linear":
         model_time = _linear_log_linear_model_grid(
             planning_22, float(source_bounds[0]), float(source_bounds[1]),
-            source.tc, max(mode[1] for mode in selected_modes), 2 * nsmax + 4,
+            source.tc, 2 * nsmax + 4,
         )
     else:
         raise ValueError(f"unknown THM intrinsic grid: {intrinsic_grid!r}")
@@ -599,9 +592,8 @@ def build_thm_intrinsic_grid(
     exact[0] = True
     exact[-1] = True
     spacing = np.diff(detector_all)
-    eps = 1.0e-10 * AP_DTM_MAX
-    exact[:-1] |= spacing < AP_DTM_MAX - eps
-    exact[1:] |= spacing < AP_DTM_MAX - eps
+    exact[:-1] |= spacing < EXACT_SOURCE_KNOT_STEP * (1.0 - 1.0e-10)
+    exact[1:] |= spacing < EXACT_SOURCE_KNOT_STEP * (1.0 - 1.0e-10)
     waveform_time = _unique_sorted_times(np.concatenate((model_time, bary_all[exact])))
 
     evaluated = model.evaluate_times(

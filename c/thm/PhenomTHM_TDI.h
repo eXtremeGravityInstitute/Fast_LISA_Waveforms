@@ -559,11 +559,12 @@ int PhenomTHM_AP_IntrinsicAdaptive(double *params,
                                    double observation_tmax);
 
 /* Shared pre-planners for THM and the aligned carriers of TPHM. */
+#define LISA_ORBITAL_RESPONSE_MAX_STEP_SECONDS 8.0e4
 int thm_append_preplanned_intrinsic_grid(const IMRPhenomTHM *model, double tc,
     double lo, double hi, double *time, int *n, int capacity);
 int thm_refine_preplanned_response_nulls(const IMRPhenomTHM *model, double tc,
     double early_stop_u, int generation, double **time, int *length, int capacity);
-/* Explicit adaptive AP sampler: a 10 ks orbit cadence with detector-aware
+/* Explicit adaptive AP sampler: the orbital cap with detector-aware
  * refinement near transfer crossings and merger. */
 int PhenomTHM_AP_IntrinsicTDIAdaptive(double *params,
                                       IMRPhenomTHM *model,

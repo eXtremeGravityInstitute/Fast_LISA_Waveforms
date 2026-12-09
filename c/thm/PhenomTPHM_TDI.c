@@ -1228,7 +1228,8 @@ static int tphm_build_fixed_response_grid(
         (3.0/8.0)*tphm_spin_orbit_step_scale(mass, source->eta, 0.5) : 0.0;
     const double stencil = (generation == 2 ? 8.0 : 4.0) *
                            THM_TDI_LARM_NOMINAL_SECONDS;
-    const double floor_step = 1.0, early_cap = 4.0e4, tail_cap = 2.0e4;
+    const double floor_step = 1.0, early_cap = LISA_ORBITAL_RESPONSE_MAX_STEP_SECONDS;
+    const double tail_cap = 2.0e4;
     const double dense_before = ceil(stencil);
     const double break_time = fmax(dense_before + floor_step, 1.3e4 * mass);
     const double break_step = fmax(floor_step, 1.8e3 * mass);

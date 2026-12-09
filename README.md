@@ -24,9 +24,11 @@ pipeline.
 
 ## Changes in this beta
 
-- THM and TPHM default to pre-planned source and response grids, with
-  targeted refinement at TDI nulls and an additional spin-orbit spacing
-  limit for TPHM. The adaptive grids remain available for comparison.
+- The sparse TDI response uses a common **80 ks** orbital cap for
+  Galactic binaries, FEW, THM, and TPHM. The THM/TPHM pre-planned intrinsic
+  grids use the same ceiling but place their knots independently. Local
+  refinement still resolves chirp, TDI null crossings, and TPHM spin-orbit
+  modulation. The adaptive THM/TPHM grids remain available for comparison.
 - Early FFTs use a cadence selected per block. The combined endpoint path
   reduces repeated waveform and packet work and retains the intrinsic
   resolution through low-mass mergers. FEW's default multimode block FFT

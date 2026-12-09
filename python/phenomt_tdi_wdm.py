@@ -69,7 +69,10 @@ FM = 3.168753575e-8
 FSTAR = 1.908538e-2
 
 DTMAX = 2.0e5
-AP_DTM_MAX = 1.0e4
+ORBITAL_RESPONSE_MAX_STEP = 8.0e4
+AP_DTM_MAX = ORBITAL_RESPONSE_MAX_STEP
+# Insert exact intrinsic samples only in the dense part of the response mesh.
+EXACT_SOURCE_KNOT_STEP = 1.0e4
 DTMIN = 1.0
 DPHASE_TRANSFER = 0.1
 DPHASE_DEFAULT = 0.5
@@ -1614,9 +1617,8 @@ def build_intrinsic_grid(
     exact[0] = True
     exact[-1] = True
     spacing = np.diff(detector_time)
-    eps = 1.0e-10 * AP_DTM_MAX
-    exact[:-1] |= spacing < AP_DTM_MAX - eps
-    exact[1:] |= spacing < AP_DTM_MAX - eps
+    exact[:-1] |= spacing < EXACT_SOURCE_KNOT_STEP * (1.0 - 1.0e-10)
+    exact[1:] |= spacing < EXACT_SOURCE_KNOT_STEP * (1.0 - 1.0e-10)
     model_time = _unique_sorted_times(np.concatenate([model_time, bary_time[exact]]))
 
     tau_model = (model_time - tc) / total_mass
@@ -1673,9 +1675,7 @@ def build_intrinsic_grid(
 def build_ucb_intrinsic_grid(source: UCBSourceParams, shape: WDMShape) -> IntrinsicGrid:
     """Build the sparse galactic-binary AP grid used by response.c."""
 
-    ns = int(200.0 * shape.Tobs / SECSYR)
-    if ns < 20:
-        ns = 20
+    ns = max(20, math.ceil(shape.Tobs / ORBITAL_RESPONSE_MAX_STEP) + 1)
     dtx = shape.Tobs / float(ns - 1)
     dtc = (shape.Tobs + 2.0 * dtx) / float(ns - 1)
     waveform_time = -dtx + dtc * np.arange(ns, dtype=np.float64)
@@ -1693,9 +1693,7 @@ def build_eccentric_ucb_carrier_grids(
 ) -> list[EccentricCarrierGrid]:
     """Build sparse AP grids for all non-negligible eccentric carriers."""
 
-    ns = int(200.0 * shape.Tobs / SECSYR)
-    if ns < 20:
-        ns = 20
+    ns = max(20, math.ceil(shape.Tobs / ORBITAL_RESPONSE_MAX_STEP) + 1)
     dtx = shape.Tobs / float(ns - 1)
     dtc = (shape.Tobs + 2.0 * dtx) / float(ns - 1)
     waveform_time = -dtx + dtc * np.arange(ns, dtype=np.float64)

@@ -34,6 +34,8 @@ except ImportError:
 
 from phenomt_tdi_wdm import (
     AP_DTM_MAX,
+    EXACT_SOURCE_KNOT_STEP,
+    ORBITAL_RESPONSE_MAX_STEP,
     CONSTELLATION_LIGHT_TIME_SECONDS,
     DTMIN,
     INTRINSIC_TDI_SWITCH_GUARD_SECONDS,
@@ -62,7 +64,6 @@ from phenomthm_tdi_wdm import (
     PARTITION_FFT_MARGIN_CYCLES,
     PARTITION_FFT_NYQUIST_GUARD_LAYERS,
     PARTITION_FFT_ROLL_SECONDS,
-    PREPLANNED_RESPONSE_CAP,
     THMPartitionBlockDiagnostic,
     THMTDIGrid,
     TRIPLES,
@@ -101,7 +102,7 @@ PI = math.pi
 SECONDS_PER_YEAR = 365.25 * 86400.0
 TPHM_ENVELOPE_FAR_DT = 2.0e4
 TPHM_ENVELOPE_SO_PHASE_STEP = 0.25
-TPHM_RESPONSE_EARLY_DT = PREPLANNED_RESPONSE_CAP
+TPHM_RESPONSE_EARLY_DT = ORBITAL_RESPONSE_MAX_STEP
 TPHM_RESPONSE_SO_PHASE_STEP = 0.5
 
 
@@ -476,7 +477,7 @@ def build_tphm_intrinsic_grid(
     else:
         model_time = _linear_log_linear_model_grid(
             model.carrier.mode22, source_lower, source_upper, source.tc,
-            max(m for _, m in selected_modes), 2 * nsmax + 4,
+            2 * nsmax + 4,
         )
     if response_grid == "adaptive":
         switches = [
@@ -509,9 +510,8 @@ def build_tphm_intrinsic_grid(
     exact[0] = True
     exact[-1] = True
     spacing = np.diff(center_source_time)
-    epsilon = 1.0e-10 * AP_DTM_MAX
-    exact[:-1] |= spacing < AP_DTM_MAX - epsilon
-    exact[1:] |= spacing < AP_DTM_MAX - epsilon
+    exact[:-1] |= spacing < EXACT_SOURCE_KNOT_STEP * (1.0 - 1.0e-10)
+    exact[1:] |= spacing < EXACT_SOURCE_KNOT_STEP * (1.0 - 1.0e-10)
 
     envelope_time = _piecewise_envelope_times(
         source_lower, source_upper, source.tc, total_mass,

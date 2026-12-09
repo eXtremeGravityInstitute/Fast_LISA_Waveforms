@@ -60,7 +60,7 @@ from few.utils.ylm import GetYlms
 
 from WDG import tw_freq
 from phenomt_tdi_wdm import (
-    AP_DTM_MAX,
+    ORBITAL_RESPONSE_MAX_STEP,
     AP_FREQ_REL_CURVATURE_TOL,
     AP_FREQ_STEP_REL_TOL,
     AP_PHASE_CURVATURE_TOL,
@@ -1552,7 +1552,7 @@ def build_tdi_time_grid(
     carrier: FEWModeCarrier,
     shape: WDMShape,
     p_splines: list[CubicSpline],
-    maximum_step: float = AP_DTM_MAX,
+    maximum_step: float = ORBITAL_RESPONSE_MAX_STEP,
     taper_width: float | None = None,
     diagnostics: dict[str, float] | None = None,
     *,
@@ -1726,7 +1726,7 @@ def build_shared_tdi_time_grid(
     collection: FEWModeCollection,
     shape: WDMShape,
     p_splines: list[CubicSpline],
-    maximum_step: float = AP_DTM_MAX,
+    maximum_step: float = ORBITAL_RESPONSE_MAX_STEP,
     taper_width: float | None = None,
     planning_stop: float | None = None,
     diagnostics: dict[str, float] | None = None,
@@ -4052,7 +4052,7 @@ def validate_modes(
     qnm_efolds: float = 8.0,
     qnm_fade_efolds: float = 2.0,
     endpoint_spectral_power_tolerance: float = 1.0e-10,
-    tdi_maximum_step: float = 1.0e4,
+    tdi_maximum_step: float = ORBITAL_RESPONSE_MAX_STEP,
     dense_chunk: int = 100000,
     fast_method: str = "block-fft",
     early_fft_bandwidth_hz: float = 1.0e-3,
@@ -4755,7 +4755,7 @@ def validate_mode(
     taper_pixels: float = 8.0,
     dense_chunk: int = 100000,
     fast_method: str = "auto",
-    tdi_maximum_step: float = 1.0e4,
+    tdi_maximum_step: float = ORBITAL_RESPONSE_MAX_STEP,
     early_fft_bandwidth_hz: float = 1.0e-3,
     early_fft_roll_seconds: float = EARLY_BLOCK_FFT_ROLL_SECONDS,
     early_fft_tile_strategy: str = "dyadic",
@@ -5415,7 +5415,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--tdi-maximum-step",
         type=float,
-        default=1.0e4,
+        default=ORBITAL_RESPONSE_MAX_STEP,
         help=(
             "maximum SSB-output spacing in seconds before track, transfer, "
             "taper, and endpoint refinements"
